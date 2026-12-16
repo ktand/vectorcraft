@@ -1,9 +1,11 @@
 //! Fork: a contour cut (C11.1): a line round art, a set distance out, to cut it free (a sticker
 //! printed with Print & Cut, a shape cut from card). The art is taken as drawn: each object's
 //! outlines from the cutting geometry ([`crate::geometry`], whatever its cut operation), its
-//! stroke's outer half, an image's frame. Each is offset by the distance with round corners, all
-//! are united, and the holes left inside are dropped unless asked for (a sticker is cut round its
-//! outside only). The result is in document points; the engine puts it on a layer of its own.
+//! stroke's outer half, an image's picture (C11.7, [`picture`]: what isn't transparent, or isn't
+//! its plain background) or, asked for or when its picture can't be told, its frame. Each is
+//! offset by the distance with round corners, all are united, and the holes left inside are
+//! dropped unless asked for (a sticker is cut round its outside only). The result is in document
+//! points; the engine puts it on a layer of its own.
 
 use std::collections::BTreeMap;
 
@@ -15,6 +17,8 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, ForeignAttribute, La
 
 use crate::ops::{NS, PREFIX, set_own_op};
 use crate::placement::MM_PER_PT;
+
+pub mod picture;
 
 /// The largest distance a contour runs out from the art, mm.
 pub const MAX_OFFSET_MM: f64 = 50.0;
@@ -30,12 +34,53 @@ pub struct Options {
     pub offset_mm: f64,
     /// Keep the holes the art leaves inside it (a ring cut as a ring), else only the outside.
     pub holes: bool,
+    /// What of a placed image the contour goes round.
+    pub images: Images,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { offset_mm: DEFAULT_OFFSET_MM, holes: false }
+        Options { offset_mm: DEFAULT_OFFSET_MM, holes: false, images: Images::default() }
     }
+}
+
+/// What of a placed image a contour goes round.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Images {
+    /// Its frame: the rectangle it was placed as.
+    Frame,
+    /// Its picture ([`picture::outline`]); its frame when the picture can't be told.
+    Picture {
+        /// How far from the background's colour a pixel may be and still be background, percent
+        /// (0–[`picture::MAX_TOLERANCE`]).
+        tolerance: f64,
+        /// The background's colour (RGB); `None`: read from the image's rim.
+        background: Option<[u8; 3]>,
+    },
+}
+
+impl Default for Images {
+    fn default() -> Self {
+        Images::Picture { tolerance: picture::DEFAULT_TOLERANCE, background: None }
+    }
+}
+
+/// What a contour went round of one image.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Followed {
+    /// Its picture, told from the rest by this.
+    Picture(picture::Edge),
+    /// Its frame, as asked.
+    Frame,
+    /// Its frame, because its picture couldn't be told: why.
+    FrameInstead(String),
+}
+
+/// A contour, and what it went round of each image under the objects.
+#[derive(Clone, Debug)]
+pub struct Contour {
+    pub path: PathData,
+    pub images: Vec<(NodeId, Followed)>,
 }
 
 /// The outer half of `n`'s widest visible stroke, points (0 without one).
@@ -63,6 +108,16 @@ fn as_path(path: &BezPath, closed: bool) -> PathData {
 /// The contour round the art of `ids` (and what is inside them), in document points: one or more
 /// closed subpaths, or why there is none.
 pub fn contour(d: &Document, ids: &[NodeId], opt: Options) -> Result<PathData, String> {
+    contour_of(d, ids, opt).map(|c| c.path)
+}
+
+/// [`contour`], with what it went round of each image.
+pub fn contour_of(d: &Document, ids: &[NodeId], opt: Options) -> Result<Contour, String> {
+    if let Images::Picture { tolerance, .. } = opt.images
+        && !(tolerance.is_finite() && (0.0..=picture::MAX_TOLERANCE).contains(&tolerance))
+    {
+        return Err(format!("the tolerance is 0 to {} percent", picture::MAX_TOLERANCE));
+    }
     if !(opt.offset_mm.is_finite() && (0.0..=MAX_OFFSET_MM).contains(&opt.offset_mm)) {
         return Err(format!("the distance is 0 to {MAX_OFFSET_MM} mm"));
     }
@@ -74,15 +129,28 @@ pub fn contour(d: &Document, ids: &[NodeId], opt: Options) -> Result<PathData, S
         let p = as_path(&o.path, o.closed);
         by_node.entry(NodeId(o.source.node)).or_default().extend(p.subpaths);
     }
-    // Images have no outline to cut: their frame.
+    // An image has no outline of its own: its picture's, else its frame.
+    let mut images = vec![];
     for item in &items {
         let Some(n) = d.node(item.id) else { continue };
-        if matches!(n.kind, NodeKind::Image(_))
+        let NodeKind::Image(im) = &n.kind else { continue };
+        let followed = match opt.images {
+            Images::Frame => Followed::Frame,
+            Images::Picture { tolerance, background } => match picture::outline(d, im, background, tolerance) {
+                Ok((outline, edge)) => {
+                    by_node.entry(n.id).or_default().extend(outline.subpaths);
+                    Followed::Picture(edge)
+                }
+                Err(why) => Followed::FrameInstead(why),
+            },
+        };
+        if !matches!(followed, Followed::Picture(_))
             && let Some(b) = n.geometric_bounds().filter(|b| b.width() > 0.0 && b.height() > 0.0)
         {
             let corners = [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x1, b.y1), Point::new(b.x0, b.y1)];
             by_node.entry(n.id).or_default().push(SubPath::polyline(&corners, true));
         }
+        images.push((n.id, followed));
     }
     if by_node.len() > MAX_PIECES {
         return Err(format!("at most {MAX_PIECES} objects can be gone round at once"));
@@ -98,7 +166,7 @@ pub fn contour(d: &Document, ids: &[NodeId], opt: Options) -> Result<PathData, S
     }
     let inputs: Vec<(&PathData, FillRule)> = pieces.iter().map(|p| (p, FillRule::NonZero)).collect();
     let united = try_unite_all(&inputs).map_err(|e| format!("the outlines couldn't be united: {e}"))?;
-    Ok(if opt.holes { united } else { outside(&united) })
+    Ok(Contour { path: if opt.holes { united } else { outside(&united) }, images })
 }
 
 /// The contour layer's name, and the attribute that marks it as the contour layer.
@@ -174,7 +242,7 @@ mod tests {
         let sq = square(&mut d, 100.0, 100.0, 100.0);
         let layer = d.layers[0].id;
         let id = d.insert(Some(layer), usize::MAX, sq).unwrap();
-        let c = contour(&d, &[id], Options { offset_mm: 5.0, holes: false }).unwrap();
+        let c = contour(&d, &[id], Options { offset_mm: 5.0, ..Options::default() }).unwrap();
         let out = 5.0 / MM_PER_PT;
         let b = bounds(&c);
         assert!((b.x0 - (100.0 - out)).abs() < 0.05 && (b.x1 - (200.0 + out)).abs() < 0.05, "{b:?}");
@@ -222,11 +290,11 @@ mod tests {
         let sq = Node::path(d.alloc_id(), PathData::single(SubPath::polyline(&corners, true)), stroke);
         let layer = d.layers[0].id;
         let id = d.insert(Some(layer), usize::MAX, sq).unwrap();
-        let c = contour(&d, &[id], Options { offset_mm: 0.0, holes: false }).unwrap();
+        let c = contour(&d, &[id], Options { offset_mm: 0.0, ..Options::default() }).unwrap();
         assert!((bounds(&c).x0 - 90.0).abs() < 0.05, "half the 20 pt stroke out: {:?}", bounds(&c));
         let (empty, _) = doc_with(vec![]);
         assert!(contour(&empty, &[], Options::default()).is_err());
-        assert!(contour(&d, &[id], Options { offset_mm: f64::NAN, holes: false }).is_err());
-        assert!(contour(&d, &[id], Options { offset_mm: 80.0, holes: false }).is_err());
+        assert!(contour(&d, &[id], Options { offset_mm: f64::NAN, ..Options::default() }).is_err());
+        assert!(contour(&d, &[id], Options { offset_mm: 80.0, ..Options::default() }).is_err());
     }
 }

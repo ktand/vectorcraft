@@ -9,7 +9,7 @@ use craft::ui::form::Field;
 use egui::Ui;
 use serde_json::{Value, json};
 
-use super::{mm_row, set};
+use super::{Num, mm_row, set};
 use crate::VectorcraftApp;
 use crate::panels::section;
 
@@ -93,12 +93,32 @@ fn weeding_rows(app: &mut VectorcraftApp, ui: &mut Ui, info: &Value) {
 struct ContourChoice {
     offset_mm: f64,
     holes: bool,
+    /// C11.7: a placed image is gone round its picture, not its frame.
+    pictures: bool,
+    /// How far from an image's background colour a pixel may be and still be background, percent.
+    tolerance: f64,
     note: Option<(bool, String)>,
 }
 
 impl Default for ContourChoice {
     fn default() -> Self {
-        ContourChoice { offset_mm: vectorcraft_cutting::contour::DEFAULT_OFFSET_MM, holes: false, note: None }
+        ContourChoice {
+            offset_mm: vectorcraft_cutting::contour::DEFAULT_OFFSET_MM,
+            holes: false,
+            pictures: true,
+            tolerance: vectorcraft_cutting::contour::picture::DEFAULT_TOLERANCE,
+            note: None,
+        }
+    }
+}
+
+/// What a contour step said: `done`, and in the warning tone the images it went round the frame of
+/// though their picture was asked for, with why (C11.7).
+fn said(r: &Value, done: String) -> (bool, String) {
+    let framed: Vec<&str> = r["images"].as_array().into_iter().flatten().filter_map(|i| i["why"].as_str()).collect();
+    match framed.first() {
+        Some(why) => (true, format!("{done}. {} {} {why}", framed.len(), tl!("images cut round their frame:"))),
+        None => (false, done),
     }
 }
 
@@ -114,10 +134,22 @@ fn contour_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     if super::check_hint(ui, "Keep Holes", c.holes, "Also cut round the holes inside the art. Off: only the outside is cut.") {
         c.holes = !c.holes;
     }
+    let hint = "A placed image is cut round its picture: what isn't transparent in it, or what isn't its plain background. Off: round its frame.";
+    if super::check_hint(ui, "Follow Pictures", c.pictures, hint) {
+        c.pictures = !c.pictures;
+    }
+    if c.pictures {
+        let most = vectorcraft_cutting::contour::picture::MAX_TOLERANCE;
+        if let Some(v) = super::number_row(ui, tl!("Background Tolerance"), "contour-tolerance", c.tolerance, &Num::whole(0.0..=most).unit("%")) {
+            c.tolerance = v.clamp(0.0, most);
+        }
+    }
+    let images = if c.pictures { "picture" } else { "frame" };
     let selected = app.session.active().is_some_and(|st| !st.selection.is_empty());
     if super::button(ui, tl!("Add Contour"), selected, Some(tl!("A cut line round the selected art; the art itself is set to No Cut."))) {
-        c.note = Some(match app.run("cutting.contour", json!({ "offsetMm": c.offset_mm, "holes": c.holes })) {
-            Ok(r) => (false, format!("{} {}", r["pieces"], tl!("contour lines on the Cut Contour layer"))),
+        let asked = json!({ "offsetMm": c.offset_mm, "holes": c.holes, "images": images, "tolerance": c.tolerance });
+        c.note = Some(match app.run("cutting.contour", asked) {
+            Ok(r) => said(&r, format!("{} {}", r["pieces"], tl!("contour lines on the Cut Contour layer"))),
             Err(e) => (true, e),
         });
     }
@@ -135,8 +167,9 @@ fn contour_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
             "Print & Cut on, a kiss cut round each selected design at the Offset, a print bleed, and a stronger cut round the whole sheet, cut last."
         );
         if super::button(ui, tl!("Make Sticker Sheet"), selected, Some(hint)) {
-            c.note = Some(match app.run("cutting.stickers", json!({ "offsetMm": c.offset_mm.min(20.0), "sheetCut": true })) {
-                Ok(r) => (false, format!("{} {}", r["pieces"], tl!("stickers, and a cut round the sheet"))),
+            let asked = json!({ "offsetMm": c.offset_mm.min(20.0), "sheetCut": true, "images": images, "tolerance": c.tolerance });
+            c.note = Some(match app.run("cutting.stickers", asked) {
+                Ok(r) => said(&r, format!("{} {}", r["pieces"], tl!("stickers, and a cut round the sheet"))),
                 Err(e) => (true, e),
             });
         }
@@ -368,6 +401,8 @@ mod tests {
         let which = Rc::new(Cell::new(show as Show));
         let mut p = panel(app(Some((300, 300))), &which);
         assert!(has(&p, "Add Contour") && has(&p, "Keep Holes"), "{:?}", p.texts());
+        // C11.7: images are gone round their picture unless it is turned off.
+        assert!(has(&p, "Follow Pictures") && has(&p, "Background Tolerance"), "{:?}", p.texts());
         run(&mut p, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50}));
         run(&mut p, "cutting.contour", json!({"offsetMm": 2}));
         assert!(p.app().session.active().unwrap().doc.layers.iter().any(|l| l.name.as_deref() == Some("Cut Contour")));

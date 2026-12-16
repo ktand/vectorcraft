@@ -63,7 +63,7 @@ xtask/src/layers.rs    EDIT                + four rows at the end of the append-
 Dependency graph (arrows point at dependencies):
 
 ```
-           ui-egui ──► engine ──► cutting ──► doc, geom, effects, text, pathops
+           ui-egui ──► engine ──► cutting ──► doc, geom, effects, text, pathops, trace
               │           │          │
               │           │          └──────► cutjob
               │           └─────────────────► cutter ──► cutjob
@@ -76,7 +76,7 @@ apps ─────────┴──► cutter-silhouette ─────�
   `serde_json`. Both sides share it: the core produces a job and the drivers consume one. Being standalone keeps
   it trivial to fuzz and to build for wasm, and an outside tool could reuse it.
 - **`vectorcraft-cutting` (L3)** sits at the layer of `cad`, whose job is much the same (walk the document and emit
-  machine-ready geometry). It depends on `doc`, `geom`, `effects`, `text` (outlines of type), `pathops` and
+  machine-ready geometry). It depends on `doc`, `geom`, `effects`, `text` (outlines of type), `pathops`, `trace` (the outline of an image's picture, C11.7) and
   `cutjob`. It has no UI and does no I/O.
 - **`vectorcraft-cutter` (L2)** depends only on `cutjob`. It defines the device traits and the virtual cutter,
   which simulates execution and records it.

@@ -8609,6 +8609,7 @@ dependencies = [
  "vectorcraft-effects",
  "vectorcraft-svg",
  "vectorcraft-text",
+ "vectorcraft-trace",
 ]
 
 [[package]]

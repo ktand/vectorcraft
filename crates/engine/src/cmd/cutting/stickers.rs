@@ -9,7 +9,7 @@ use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_cutjob::{GroupSetup, Grouping, Op};
-use vectorcraft_cutting::contour::{Options, contour, contour_layer, contour_layer_node, contour_node};
+use vectorcraft_cutting::contour::{Options, contour_layer, contour_layer_node, contour_node, contour_of};
 use vectorcraft_cutting::ops::{NS, PREFIX, set_own_op};
 use vectorcraft_cutting::placement::MM_PER_PT;
 use vectorcraft_doc::{Appearance, ForeignAttribute, LayerColor, Node};
@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Make Sticker Sheet",
         [],
         None,
-        "{ids?, offsetMm?: 0–20 (default 1.5: the kiss cut's distance round each design), bleed?: bool (default true: a print bleed under the art), sheetCut?: bool (default false: also cut round the whole sheet, through the backing), sheetMarginMm?: 2–50 (default 5: the sheet cut's distance round the stickers)} the designs (ids, else the selection) made into a sticker sheet, one undo step: Print & Cut on; a contour round each design on the Cut Contour layer (the kiss cut, the document's cut settings), the art itself set to No Cut; a print bleed; with sheetCut, a rectangle round the stickers on the Sheet Cut layer, cut last with its own setup (force doubled, two passes), the job then cut by layer → {contour, pieces, sheetCut: its id or null}",
+        "{ids?, offsetMm?: 0–20 (default 1.5: the kiss cut's distance round each design), bleed?: bool (default true: a print bleed under the art), sheetCut?: bool (default false: also cut round the whole sheet, through the backing), sheetMarginMm?: 2–50 (default 5: the sheet cut's distance round the stickers), images?, tolerance?, background?: what of a placed image the kiss cut goes round, as cutting.contour takes them} the designs (ids, else the selection) made into a sticker sheet, one undo step: Print & Cut on; a contour round each design on the Cut Contour layer (the kiss cut, the document's cut settings), the art itself set to No Cut; a print bleed; with sheetCut, a rectangle round the stickers on the Sheet Cut layer, cut last with its own setup (force doubled, two passes), the job then cut by layer → {contour, pieces, sheetCut: its id or null, images: as cutting.contour gives them}",
         has_doc,
         add
     )]
@@ -48,12 +48,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "offsetMm is 0–20, sheetMarginMm 2–50"));
     }
     let (bleed, sheet) = (flag(p, "bleed", true)?, flag(p, "sheetCut", false)?);
+    let images = super::contour::images(p, CMD)?;
     let ids = super::objects(s, p, CMD)?;
     if ids.is_empty() {
         return Err(bad(CMD, "select the designs to make stickers of"));
     }
     let d = &s.doc()?.doc;
-    let path = contour(d, &ids, Options { offset_mm, holes: false }).map_err(|e| bad(CMD, e))?;
+    let made = contour_of(d, &ids, Options { offset_mm, holes: false, images }).map_err(|e| bad(CMD, e))?;
+    let path = made.path;
     let pieces = path.subpaths.len();
     let around = path.bounds().ok_or_else(|| bad(CMD, "the designs have no size"))?;
     let m = margin_mm / MM_PER_PT;
@@ -132,5 +134,5 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     let contour_id = out.0.ok_or_else(|| bad(CMD, "the stickers weren't made"))?;
-    Ok(json!({ "contour": contour_id.0, "pieces": pieces, "sheetCut": out.1.map(|i| i.0) }))
+    Ok(json!({ "contour": contour_id.0, "pieces": pieces, "sheetCut": out.1.map(|i| i.0), "images": super::contour::followed(&made.images) }))
 }

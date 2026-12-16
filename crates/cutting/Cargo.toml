@@ -18,6 +18,8 @@ craft-geom = { workspace = true }
 vectorcraft-effects = { workspace = true }
 # Clipping masks: the visible part of a closed outline.
 craft-pathops = { workspace = true }
+# An image's picture, outlined for a contour.
+vectorcraft-trace = { workspace = true }
 image = { workspace = true }
 serde_json = { workspace = true }
 

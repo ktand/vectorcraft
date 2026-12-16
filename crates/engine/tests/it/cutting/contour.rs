@@ -59,3 +59,36 @@ fn a_sticker_sheet_in_one_step() {
     let settings = s.execute("cutting.settings.get", &json!({})).unwrap()["settings"].clone();
     assert_eq!(settings["printAndCut"], json!(false), "one undo step");
 }
+
+/// C11.7: a placed image is gone round its picture (here a disc on white, the white taken away),
+/// and round its frame when asked; the result says which.
+#[test]
+fn a_contour_follows_the_picture_in_an_image() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let disc = vectorcraft_trace::Raster::from_fn(120, 120, |x, y| {
+        let far = (f64::from(x) - 59.5).hypot(f64::from(y) - 59.5);
+        if far < 35.0 { [200, 30, 30, 255] } else { [255, 255, 255, 255] }
+    });
+    let data = vectorcraft_format::base64_encode(&disc.encode_png());
+    let image = s.execute("file.place", &json!({"name": "disc.png", "dataBase64": data, "at": [300, 300], "link": false})).unwrap()["ids"][0].clone();
+    let width = |s: &Session, id: &serde_json::Value| {
+        let b = s.active().unwrap().doc.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).unwrap().geometric_bounds().unwrap();
+        b.width()
+    };
+    assert!(s.execute("cutting.contour", &json!({"ids": [image], "images": "outline"})).is_err());
+    assert!(s.execute("cutting.contour", &json!({"ids": [image], "background": "white"})).is_err());
+    assert!(s.execute("cutting.contour", &json!({"ids": [image], "tolerance": 90})).is_err());
+    let picture = s.execute("cutting.contour", &json!({"ids": [image], "offsetMm": 1, "noCutArt": false})).unwrap();
+    assert_eq!(picture["images"][0]["followed"], json!("background"), "{picture}");
+    assert_eq!(picture["images"][0]["background"], json!("#ffffff"), "{picture}");
+    let frame = s.execute("cutting.contour", &json!({"ids": [image], "offsetMm": 1, "noCutArt": false, "images": "frame"})).unwrap();
+    assert_eq!(frame["images"][0]["followed"], json!("frame"), "{frame}");
+    assert!(frame["images"][0].get("why").is_none(), "asked for: {frame}");
+    let (round_picture, round_frame, placed) = (width(&s, &picture["id"]), width(&s, &frame["id"]), width(&s, &image));
+    assert!(round_picture < placed && placed < round_frame, "{round_picture} < {placed} < {round_frame}");
+    // The sticker sheet's kiss cut follows the picture too.
+    let sheet = s.execute("cutting.stickers", &json!({"ids": [image], "offsetMm": 1})).unwrap();
+    assert_eq!(sheet["images"][0]["followed"], json!("background"), "{sheet}");
+    assert!(width(&s, &sheet["contour"]) < placed);
+}

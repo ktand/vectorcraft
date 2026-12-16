@@ -441,11 +441,23 @@ For stickers and shapes printed and cut out. Select the art, then open **Contour
 
 - **Offset:** how far out the line runs (default 2 mm). Corners are rounded.
 - **Keep Holes:** also cut round the holes inside the art. Off, only the outside is cut.
+- **Follow Pictures:** a placed image (a PNG, a JPEG) is cut round its picture, not round the rectangle it came
+  in. In an image with transparency, the picture is what isn't transparent. In one without, its plain background
+  is taken away: the colour most of the image's edge has, in from the edge as far as that colour goes, so white
+  inside the picture stays. Off, the image is cut round its frame.
+- **Background Tolerance:** how far from the background's colour a pixel may be and still count as background
+  (default 10 %). Raise it when bits of background are left round the picture (a JPEG's noise, a soft shadow);
+  lower it when the cut eats into light parts of the picture.
 - **Add Contour:** adds the line.
 
 Pieces closer together than twice the offset share one line. The line goes on a **Cut Contour** layer (thin
 magenta, set to Cut), and the art itself is set to No Cut, so only the line round it is cut. Undo takes the
 contour away and puts the art's operation back.
+
+An image with no plain background (a photo to its edges) is cut round its frame, and the panel says so under
+the button. Specks of picture under a millimetre get no line of their own. When the background isn't the
+colour most of the edge has, `cutting.contour` takes it as `background: "#rrggbb"`; the panel has no field for
+it yet.
 
 ### Stencils: bridges
 
