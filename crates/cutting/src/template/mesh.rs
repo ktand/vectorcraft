@@ -221,12 +221,17 @@ mod tests {
         /// Any bytes read as either kind: an answer or an error, never a panic.
         #[test]
         fn any_bytes_are_safe(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..400), text in "[vf0-9 ./\\-\\n]{0,300}") {
-            let _ = read("x.stl", &bytes);
-            let _ = read("x.obj", &bytes);
-            let _ = read("x.obj", text.as_bytes());
+            // A model within the limits, or an error that says why.
+            let safe = |r: Result<Solid, String>| match r {
+                Ok(s) => s.verts.len() <= MAX_VERTS && s.faces.len() <= MAX_TRIANGLES,
+                Err(why) => !why.is_empty(),
+            };
+            proptest::prop_assert!(safe(read("x.stl", &bytes)));
+            proptest::prop_assert!(safe(read("x.obj", &bytes)));
+            proptest::prop_assert!(safe(read("x.obj", text.as_bytes())));
             let mut stl = b"solid x\n".to_vec();
             stl.extend(text.replace('f', "vertex").as_bytes());
-            let _ = read("x.stl", &stl);
+            proptest::prop_assert!(safe(read("x.stl", &stl)));
         }
     }
 }

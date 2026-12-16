@@ -1,6 +1,7 @@
-//! Placed documents (`file.place` of a VectorCraft document, a PDF or a `.ai` file from a file,
-//! with `link`): one locked object showing an artboard of the document or a page of the PDF, a
-//! [`PlacedDocument`].
+//! Placed documents (`file.place` of a VectorCraft document, a PDF, a `.ai` file or an EPS file
+//! from a file, with `link`): one locked object showing an artboard of the document, a page of the
+//! PDF or the EPS file's art, a [`PlacedDocument`]. An EPS file whose bytes a `.ai` file's editing
+//! data includes opens as one too, read from those bytes.
 //!
 //! The object keeps the file's bytes (in the document's images, like image data) and the link; the
 //! art it shows is read from them the way placing the file without Link reads it
@@ -18,10 +19,10 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::links::hash_bytes;
 use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, key_for};
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
-use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_pdf::CropTo;
 
 use super::super::fileio;
@@ -33,6 +34,16 @@ pub(crate) const MAX_FILE: usize = 256 << 20;
 const NATIVE: [&str; 2] = ["vectorcraft", "template"];
 /// The type a placed VectorCraft document's bytes are stored with (a PDF's: its format's).
 const MIME: &str = "application/json";
+/// The type a placed EPS or PostScript file's bytes are stored with.
+pub(crate) const POSTSCRIPT: &str = "application/postscript";
+/// What follows the hash in the key of a placed PostScript `.ai` file ([`key_for`]).
+const AI_MARK: &str = "-ai";
+
+/// Is `key` (of a placed document) a PostScript `.ai` file's ([`AI_MARK`])? Hashes are hex, so
+/// only the mark puts `-ai-` in a key.
+pub(crate) fn is_postscript_ai_key(key: &str) -> bool {
+    key.contains(&format!("{AI_MARK}-"))
+}
 
 /// Is `name` with `bytes` a VectorCraft document?
 pub(crate) fn is_native(name: &str, bytes: &[u8]) -> bool {
@@ -44,6 +55,12 @@ pub(crate) fn is_pdf(name: &str, bytes: &[u8]) -> bool {
     fileio::detect(name, bytes).is_some_and(|f| matches!(f.id, "pdf" | "ai" | "ait")) && !vectorcraft_pdf::is_postscript(bytes)
 }
 
+/// Is `bytes` an EPS file, a PostScript file or a PostScript `.ai` or `.ait` file, read by the EPS
+/// importer (not a DCS file, which is placed as a linked image)?
+pub(crate) fn is_postscript(bytes: &[u8]) -> bool {
+    vectorcraft_pdf::is_postscript(bytes) && !super::dcs::is_dcs(bytes)
+}
+
 /// The editing data of the `.ai` file `name` (`bytes`) when its PDF part is only a placeholder, or
 /// can't be read:
 /// the document its pages are read from ([`super::pdf_art`]), with the files it links. `None` for
@@ -53,16 +70,24 @@ pub(crate) fn editing_data(name: &str, bytes: &[u8]) -> Option<Document> {
         return None;
     }
     let opts = fileio::LoadOptions::default();
-    let read = fileio::page_document(bytes, 0, &opts);
-    match fileio::page_or_editing_data(name, bytes, &opts, 0, read) {
+    vectorcraft_doc::cancel::check().ok()?;
+    let opened = vectorcraft_pdf::open_pdf(bytes, None).ok();
+    let read = match &opened {
+        Some(opened) => fileio::opened_page_document(bytes, opened, 0, &opts),
+        None => fileio::page_document(bytes, 0, &opts),
+    };
+    match fileio::page_or_editing_data(name, bytes, opened.as_ref(), &opts, 0, read) {
         Ok((doc, _, true)) => Some(doc),
         _ => None,
     }
 }
 
-/// The type the bytes of placed file `name` (`bytes`) are stored with: a PDF's format's, else
-/// [`MIME`].
+/// The type the bytes of placed file `name` (`bytes`) are stored with: a PDF's format's,
+/// [`POSTSCRIPT`] for an EPS or PostScript file, else [`MIME`].
 fn mime(name: &str, bytes: &[u8]) -> &'static str {
+    if is_postscript(bytes) {
+        return POSTSCRIPT;
+    }
     fileio::detect(name, bytes).filter(|_| is_pdf(name, bytes)).map_or(MIME, |f| f.mime)
 }
 
@@ -108,7 +133,9 @@ pub(crate) struct DocumentArt {
 /// Artboard `page` (1-based) of the VectorCraft document `name` (`bytes`, read from `path` when
 /// there is one, so its linked images are found), clipped to the artboard unless `bounding`; or
 /// page `page` of the PDF or `.ai` file `name`, clipped to its box `page_box` unless `bounding`
-/// ([`super::pdf_art`]).
+/// ([`super::pdf_art`]); or the art of the EPS or PostScript file `name` ([`is_postscript`]) on
+/// its page `page`, clipped to its bounding box unless `bounding`, as placing it without Link reads
+/// it.
 pub(crate) fn document_art(
     name: &str,
     bytes: &[u8],
@@ -118,15 +145,16 @@ pub(crate) fn document_art(
     page_box: PageBox,
     cmd: &str,
 ) -> Result<DocumentArt> {
-    opened_document_art(name, (bytes, None), path, page, bounding, page_box, cmd)
+    opened_document_art(name, (bytes, None, false), path, page, bounding, page_box, cmd)
 }
 
 /// [`document_art`] of `bytes` and, for a PDF already read, `opened`: the PDF `bytes` as
 /// [`vectorcraft_pdf::open_pdf`] read it without a password, so its page is read without reading
-/// the file again.
+/// the file again. `linked_pages` means the linked-pages command already checked the file's editing
+/// attachment once, before reading its pages.
 fn opened_document_art(
     name: &str,
-    (bytes, opened): (&[u8], Option<&vectorcraft_pdf::Opened>),
+    (bytes, opened, linked_pages): (&[u8], Option<&vectorcraft_pdf::Opened>, bool),
     path: Option<&str>,
     page: u32,
     bounding: bool,
@@ -135,7 +163,7 @@ fn opened_document_art(
 ) -> Result<DocumentArt> {
     let file = fileio::file_name(name);
     let pdf = is_pdf(name, bytes);
-    if !pdf && !is_native(name, bytes) {
+    if !pdf && !is_native(name, bytes) && !is_postscript(bytes) {
         return Err(bad(cmd, format!("`{file}` isn't a VectorCraft document, a PDF or a PDF-compatible .ai file")));
     }
     if bytes.len() > MAX_FILE {
@@ -143,8 +171,10 @@ fn opened_document_art(
     }
     if pdf {
         let o = fileio::LoadOptions { crop: crop_to(page_box), ..Default::default() };
-        return super::pdf_art(name, (bytes, opened), path, page as usize, o, bounding, cmd);
+        return super::pdf_art(name, (bytes, opened, !linked_pages), path, page as usize, o, bounding, cmd);
     }
+    // A VectorCraft document, or an EPS or PostScript file: the document our EPS files carry, else
+    // what its PostScript draws.
     let mut l = fileio::load(name, bytes)?;
     // Its linked images show their files; its placed documents stay as they are, unless their
     // stored bytes are lost, when resolving reads their files, which can place this one again.
@@ -153,11 +183,27 @@ fn opened_document_art(
     if let Some(_reading) = Reading::enter(bytes) {
         super::super::links::resolve(&mut l.doc, super::super::links::LinkBase::file(path), false, false);
     }
+    vectorcraft_doc::cancel::check()?;
     l.doc.drop_edit_modes();
+    // Measure and crop in this source's composite fonts, not those of the front document.
+    // The existing thread-local loan restores its caller's context on every return or unwind.
+    let source_fonts = l.doc.composite_fonts.clone();
+    let _source_fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&source_fonts);
+    // The native file does not store type's layout bounds. Measure them before cropping or
+    // copying the art, so the placed group keeps the positions of aligned point type.
+    for warning in crate::Session::refresh_text_bounds(&mut l.doc) {
+        if !l.warnings.contains(&warning) {
+            l.warnings.push(warning);
+        }
+    }
     let n = l.doc.artboards.len();
     let board = (page as usize).checked_sub(1).and_then(|i| l.doc.artboards.get(i)).map(|a| a.rect);
     let artboards = if n == 1 { "artboard" } else { "artboards" };
     let board = board.ok_or_else(|| bad(cmd, format!("page {page}: `{file}` has {n} {artboards}")))?;
+    // Native and restored page artwork stores the fill outside the layers we extract.
+    if let Some(filled) = l.doc.with_artboard_fills([page as usize - 1]) {
+        l.doc = filled;
+    }
     let layers = std::mem::take(&mut l.doc.layers);
     let symbols = l.doc.symbol_boxes();
     let nodes = super::on_artboard(&symbols, &layers, board);
@@ -193,6 +239,27 @@ impl Drop for Reading {
     }
 }
 
+std::thread_local! {
+    /// How many placed documents [`read_document`] is reading inside one another on this thread.
+    static DRAWING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A placed document being read for drawing ([`DRAWING`]): the count goes down when this goes.
+struct Drawing;
+
+impl Drawing {
+    /// `None` when [`MAX_NESTED_READS`] are being read.
+    fn enter() -> Option<Self> {
+        DRAWING.with(|d| (d.get() < MAX_NESTED_READS).then(|| d.set(d.get() + 1))).map(|()| Drawing)
+    }
+}
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        DRAWING.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
 /// `nodes` as one group, clipped to `clip` (its own ids: what drawing reads).
 fn group(nodes: Vec<Node>, clip: Option<Rect>) -> Node {
     let mut children: Vec<Arc<Node>> = nodes.into_iter().map(Arc::new).collect();
@@ -204,9 +271,22 @@ fn group(nodes: Vec<Node>, clip: Option<Rect>) -> Node {
 
 /// `p`'s file (`bytes`) read as the art it shows: how the document model reads placed documents
 /// ([`vectorcraft_doc::placed_document::set_loader`]).
+/// `None` past [`MAX_NESTED_READS`] placed documents read inside one another: opening a file can
+/// draw the placed documents in it, whose files can place others.
 pub(crate) fn read_document(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
-    let a = document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok()?;
+    let _drawing = Drawing::enter()?;
+    #[cfg(test)]
+    DOCUMENT_READS.with(|n| n.set(n.get() + 1));
+    let mut a = document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok()?;
+    // Resource preparation must also see placements kept only in stored brush art.
+    vectorcraft_brush::stored_art::StoredArt::read(&a.doc).mount_as_stored(&mut a.doc);
     Some((a.doc, group(a.nodes, a.clip), a.frame))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Placed documents read for drawing on this thread, for tests that count work.
+    pub(crate) static DOCUMENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `p`'s file read again, while it is the file it was read from (how the document model gets it
@@ -292,6 +372,10 @@ fn read_source(
     let hash = shared.map_or_else(|| hash_bytes(bytes), |f| f.hash.to_string());
     let opened = shared.map(|f| f.opened);
     let shared = shared.map(|f| f.bytes);
+    // A PostScript `.ai` is read with the artboard its header gives, an EPS file on its page: the
+    // same bytes under the two names show different art, so they have keys of their own.
+    let ai = is_postscript(bytes) && fileio::detect(name, bytes).is_some_and(|f| matches!(f.id, "ai" | "ait"));
+    let hash = if ai { format!("{hash}{AI_MARK}") } else { hash };
     // The same document placed the same way is read once (placing it again is free).
     let key = key_for(&hash, page, bounding, page_box);
     // Resolving its links depends on where the file is and on what the caller may read, so a hit
@@ -302,11 +386,14 @@ fn read_source(
         if let Some(b) = shared {
             s.blob.bytes = b.clone();
         }
+        vectorcraft_doc::cancel::check()?;
         return Ok(s);
     }
-    let a = opened_document_art(name, (bytes, opened), path, page, bounding, page_box, cmd)?;
+    let mut a = opened_document_art(name, (bytes, opened, shared.is_some()), path, page, bounding, page_box, cmd)?;
+    // Primed reads need the same stored brush roots as reads through the loader.
+    vectorcraft_brush::stored_art::StoredArt::read(&a.doc).mount_as_stored(&mut a.doc);
     let bytes = shared.cloned().unwrap_or_else(|| Arc::new(bytes.to_vec()));
-    let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None };
+    let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None, file_font: Default::default() };
     let shown = PlacedDocument {
         link: LinkInfo { page: Some(page), ..LinkInfo::new(path.unwrap_or(name)) },
         key: key.clone(),
@@ -321,10 +408,12 @@ fn read_source(
     blob.proxy = preview(&a.doc, &art, a.frame).map(Arc::new);
     let (color_mode, editing_data) = (a.doc.color_mode, a.editing_data);
     // Drawing it needn't read it again.
+    vectorcraft_doc::cancel::check()?;
     vectorcraft_doc::placed_document::prime(&shown, blob.bytes.clone(), (a.doc, art, a.frame));
     let s = Source { blob, key, page_box, frame: a.frame, warnings: a.warnings, color_mode, editing_data };
     if !confined {
         let mut m = lock_memo();
+        vectorcraft_doc::cancel::check()?;
         if m.len() >= MEMO_SIZE {
             m.remove(0);
         }
@@ -366,17 +455,30 @@ fn preview(doc: &Document, art: &Node, frame: Rect) -> Option<Vec<u8>> {
         })
         .collect();
     let rgba = image::RgbaImage::from_raw(w, h, px)?;
-    let mut out = vec![];
-    // Opaque but for the edge's anti-aliasing (an artboard drawn to whole pixels) and compositing's
-    // rounding: JPEG.
     let inner = |x: u32, y: u32| x > 0 && y > 0 && x + 1 < w && y + 1 < h;
     if rgba.enumerate_pixels().all(|(x, y, p)| p[3] >= 250 || !inner(x, y)) {
         let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80).encode_image(&rgb).ok()?;
+        let raw = craft_image_codecs::Image::from_raw(
+            rgb.width(),
+            rgb.height(),
+            craft_image_codecs::ChannelLayout::Rgb,
+            craft_image_codecs::SampleType::U8,
+            rgb.into_raw(),
+        )
+        .ok()?;
+        let opts = craft_image_codecs::EncodeOptions { jpeg_quality: 80, ..Default::default() };
+        craft_image_codecs::encode(&raw, craft_image_codecs::Format::Jpeg, &opts).ok()
     } else {
-        rgba.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
+        let raw = craft_image_codecs::Image::from_raw(
+            rgba.width(),
+            rgba.height(),
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            rgba.into_raw(),
+        )
+        .ok()?;
+        craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()
     }
-    Some(out)
 }
 
 /// `s` stored in `d` (objects showing the same thing share one blob).
@@ -428,7 +530,10 @@ pub(crate) fn full_documents(d: &Document) -> (Cow<'_, Document>, Vec<String>) {
         let Some(blob) = out.images.get(&p.key) else { continue };
         match vectorcraft_doc::placed_document::full_bytes(&p, blob) {
             Some(bytes) => {
-                out.images.insert(p.key.clone(), ImageBlob { mime: mime(p.link.name(), &bytes).into(), bytes, proxy: blob.proxy.clone() });
+                out.images.insert(
+                    p.key.clone(),
+                    ImageBlob { mime: mime(p.link.name(), &bytes).into(), bytes, proxy: blob.proxy.clone(), file_font: Default::default() },
+                );
             }
             None => {
                 previews.insert(p.key);
@@ -461,7 +566,7 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
     let a = document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
     let m = p.art_xf(a.frame).ok_or_else(|| bad(cmd, format!("object {} has no size", id.0)))?;
     let mut nodes = a.nodes;
-    super::adopt::adopt(d, &a.doc, &mut nodes);
+    super::adopt::adopt(d, &a.doc, &mut nodes, cmd)?;
     let mut children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
     if let Some(r) = a.clip {
         children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));

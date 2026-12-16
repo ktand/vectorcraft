@@ -7,10 +7,10 @@
 
 use std::collections::HashMap;
 
+use craft_geom::{BezPath, FillRule, PathData, PathEl, Shape};
+use craft_pathops::{BoolOp, DEFAULT_PRECISION, Join, offset_path, try_boolean, try_unite_all};
 use vectorcraft_cutjob::{CuttingSettings, Grouping, JobWarning, OpKind, SourceRef};
 use vectorcraft_doc::Document;
-use vectorcraft_geom::{BezPath, FillRule, PathData, PathEl, Shape};
-use vectorcraft_pathops::{BoolOp, DEFAULT_PRECISION, Join, offset_path, try_boolean, try_unite_all};
 
 use crate::geometry::{Outline, subpaths};
 use crate::group::group_of;
@@ -95,9 +95,9 @@ pub fn knockout(d: &Document, s: &CuttingSettings, items: &[Item], outlines: Vec
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Rect, shapes};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_geom::{Rect, shapes};
 
     use super::*;
 

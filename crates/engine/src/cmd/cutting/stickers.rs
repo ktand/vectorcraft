@@ -5,6 +5,7 @@
 //! of its own (the Sheet Cut layer, cut last with its own, stronger setup: through the backing).
 //! The job is then cut by layer, so the sheet cut gets its own setup.
 
+use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_cutjob::{GroupSetup, Grouping, Op};
@@ -12,7 +13,6 @@ use vectorcraft_cutting::contour::{Options, contour, contour_layer, contour_laye
 use vectorcraft_cutting::ops::{NS, PREFIX, set_own_op};
 use vectorcraft_cutting::placement::MM_PER_PT;
 use vectorcraft_doc::{Appearance, ForeignAttribute, LayerColor, Node};
-use vectorcraft_geom::{Rect, shapes};
 
 use super::{CommandSpec, Result, Session, bad, check_numbers, cmd, has_doc};
 

@@ -35,6 +35,39 @@ const BLUR: &str = r#"<filter id="Soft"><feGaussianBlur stdDeviation="2"/></filt
 const SHIFT: &str = r#"<filter id="Shift"><feOffset dx="3" dy="3"/></filter>"#;
 
 #[test]
+fn byte_import_keeps_svg_encodings_and_uses_one_undo_step() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><filter id="café"><feOffset dx="3"/></filter></svg>"#;
+    let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain(svg.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    let latin1: Vec<u8> = format!("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>{svg}").chars().map(|c| c as u8).collect();
+    for bytes in [svg.as_bytes().to_vec(), utf16, latin1] {
+        let mut s = session();
+        let out = run(&mut s, "svgFilter.import", json!({"dataBase64": vectorcraft_format::base64_encode(&bytes)}));
+        assert_eq!(out["added"], json!(["café"]));
+        assert_eq!(names(&mut s), ["café"]);
+        assert_eq!(steps(&s), 1);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(names(&mut s).is_empty());
+    }
+}
+
+#[test]
+fn byte_import_refuses_invalid_oversized_and_compressed_files_without_an_edit() {
+    let mut s = session();
+    assert!(err(&mut s, "svgFilter.import", json!({"dataBase64": "!"})).contains("dataBase64"));
+    assert!(err(&mut s, "svgFilter.import", json!({"dataBase64": 3})).contains("must be a string"));
+    let mut inline = "é".repeat(8 << 20);
+    inline.push(' ');
+    assert!(err(&mut s, "svgFilter.import", json!({"svg": inline})).contains("larger than 16777216 bytes"));
+    assert!(names(&mut s).is_empty());
+    assert_eq!(steps(&s), 0);
+    for bytes in [vec![0xff], vec![b' '; (16 << 20) + 1], vectorcraft_svg::compress("<svg/>")] {
+        assert!(s.execute("svgFilter.import", &json!({"dataBase64": vectorcraft_format::base64_encode(&bytes)})).is_err());
+        assert!(names(&mut s).is_empty());
+        assert_eq!(steps(&s), 0);
+    }
+}
+
+#[test]
 fn filters_are_defined_edited_and_deleted_in_one_undo_step_each() {
     let mut s = session();
     assert_eq!(run(&mut s, "svgFilter.list", json!({}))["filters"], json!([]));
@@ -257,6 +290,24 @@ fn pasted_art_keeps_a_filter_another_of_its_name_would_replace() {
     run(&mut u, "edit.pasteInPlace", json!({}));
     let both = filter_effects(&u);
     assert_eq!(both, [("Shift".to_string(), SHIFT_MORE.to_string()), ("Shift".to_string(), SHIFT_MORE.to_string())]);
+}
+
+/// Pasted again, art whose filter was renamed takes the name the first paste gave it, so the
+/// same filter does not come in under a new name each time.
+#[test]
+fn pasting_a_renamed_filter_again_reuses_its_name() {
+    let mut s = session();
+    run(&mut s, "svgFilter.define", json!({"xml": SHIFT}));
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs>{SHIFT_MORE}</defs><rect width="30" height="30" filter="url(#Shift)"/></svg>"#
+    );
+    run(&mut s, "clipboard.importSvg", json!({"svg": svg}));
+    run(&mut s, "edit.pasteInPlace", json!({}));
+    run(&mut s, "edit.pasteInPlace", json!({}));
+    let pasted = filter_effects(&s);
+    assert_eq!(pasted.len(), 2);
+    assert_eq!(pasted[0], pasted[1], "{pasted:?}");
+    assert_ne!(pasted[0].0, "Shift", "{pasted:?}");
 }
 
 /// A pasted filter at the size limit, which "Shift 2" would make too long to draw, keeps its own
@@ -551,6 +602,26 @@ fn svg_export_keeps_a_measured_region_only_on_the_object_alone() {
     assert!(after.contains("<image") && !after.contains("<feOffset dx=\"3\""), "{after}");
 }
 
+/// SVG export keeps a filter live only in a user space SVG import stores again: `scale` 1000 with
+/// `axes` that double it scales the user space 2000 times, past what import holds, so the object is
+/// written as an image instead of a filter that would be left out when the file is opened.
+#[test]
+fn svg_export_writes_an_image_for_a_user_space_import_cannot_store() {
+    let hue = r#"<filter id="Hue"><feColorMatrix type="hueRotate" values="90"/></filter>"#;
+    for (scale, axes, live) in [(2.0, json!([2, 0, 0, 2]), true), (1000.0, json!([2, 0, 0, 2]), false)] {
+        let mut s = session();
+        let a = rect(&mut s, 10.0);
+        run(&mut s, "effect.apply", json!({"effect": "svg.filter", "ids": [a.0], "params": {"xml": hue, "scale": scale, "axes": axes}}));
+        let out = svg(&mut s);
+        assert_eq!((out.contains("<feColorMatrix"), out.contains("<image")), (live, !live), "scale {scale}: {out}");
+        let (back, warnings) = vectorcraft_svg::import_with_report(&out).unwrap();
+        assert!(warnings.is_empty(), "scale {scale}: {warnings:?}");
+        let mut kept = 0;
+        back.walk(|n| kept += n.appearance.effects.iter().filter(|e| e.id == "svg.filter").count());
+        assert_eq!(kept, usize::from(live), "scale {scale}: {out}");
+    }
+}
+
 /// SVG export writes a filter rebuilt from its filter elements and filter attributes, not the XML
 /// the effect holds.
 #[test]
@@ -573,6 +644,23 @@ fn moving_the_object_moves_the_filters_origin() {
     run(&mut s, "object.move", json!({"ids": [a.0], "dx": 5, "dy": -2}));
     let p = &s.doc().unwrap().doc.node(a).unwrap().appearance.effects[0].params;
     assert_eq!(p["origin"], json!([8.0, 2.0]));
+}
+
+/// `axes` turns or skews the filter's user space; a move moves only its origin. Axes the effect
+/// can't measure are refused.
+#[test]
+fn axes_turn_the_filters_user_space_and_bad_axes_are_refused() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0);
+    run(&mut s, "effect.apply", json!({"effect": "svg.filter", "ids": [a.0], "params": {"xml": SHIFT, "axes": [0, 1, -1, 0]}}));
+    run(&mut s, "object.move", json!({"ids": [a.0], "dx": 5, "dy": -2}));
+    let p = &s.doc().unwrap().doc.node(a).unwrap().appearance.effects[0].params;
+    assert_eq!((&p["axes"], &p["origin"]), (&json!([0, 1, -1, 0]), &json!([5.0, -2.0])));
+    for axes in [json!([0, 0, 0, 0]), json!([1, 0, 0]), json!([1, 0, 0, "1"]), json!([1001, 0, 0, 1]), json!(null), json!("x")] {
+        let e = err(&mut s, "effect.apply", json!({"effect": "svg.filter", "ids": [a.0], "params": {"xml": SHIFT, "axes": axes}}));
+        assert!(e.contains("`axes` must be [a, b, c, d]"), "{axes}: {e}");
+    }
+    assert!(err(&mut s, "effect.setParams", json!({"ids": [a.0], "index": 0, "params": {"axes": [0.01, 0, 0, 0.01]}})).contains("`axes` must be"));
 }
 
 #[test]
@@ -604,7 +692,7 @@ fn rect_at(s: &mut Session, at: f64, size: f64) -> NodeId {
 }
 
 fn render(s: &Session) -> vectorcraft_render::Rendered {
-    vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true)
+    vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true)
 }
 
 #[test]
@@ -620,9 +708,27 @@ fn the_canvas_and_pdf_draw_the_filter() {
     let doc = s.doc().unwrap().doc.clone();
     let out = crate::cmd::rasterfx::export_pdf_with_report(&doc, &Default::default()).unwrap();
     let back = vectorcraft_pdf::import(&out.bytes).unwrap();
-    let again = vectorcraft_render::Renderer::new().render_region(&back, vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+    let again = vectorcraft_render::Renderer::new().render_region(&back, craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
     let px = again.pixel(100, 100);
     assert!(px[0] > 240 && px[1] < 15 && px[2] < 15, "{px:?}");
+}
+
+/// An SVG glow from the art's own colors (its blur merged under it), on art a fraction of a point
+/// wide, stays an SVG filter on import, and drawn at 30 pixels a point the art keeps its own
+/// pixels although the filter runs at the document's 72 ppi raster effects resolution.
+#[test]
+fn imported_glow_keeps_the_art_sharp_when_zoomed_in() {
+    let src = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><filter id="glow" x="-20%" y="-40%" width="140%" height="180%"><feGaussianBlur stdDeviation="0.18" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter><g filter="url(#glow)"><rect x="5.25" y="5" width="0.5" height="4" fill="#ffdca6"/></g></svg>"##;
+    let (doc, warnings) = vectorcraft_svg::import_with_report(src).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let mut kept = 0;
+    doc.walk(|n| kept += n.appearance.effects.iter().filter(|e| e.id == "svg.filter").count());
+    assert_eq!((kept, doc.raster_effects_ppi), (1, 72.0));
+    let r = vectorcraft_render::Renderer::new().render_region(&doc, craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0), 30.0, true);
+    assert_eq!(&r.pixel(165, 210)[..3], &[0xff, 0xdc, 0xa6], "the bar's own color at 5.5 pt");
+    // The filter's region ends at 5.85 pt.
+    let glow = r.pixel(174, 210);
+    assert!(glow[..3] != [0xff, 0xdc, 0xa6] && glow[..3] != [255, 255, 255], "the glow beside the bar at 5.8 pt: {glow:?}");
 }
 
 fn session_without_art() -> Session {
@@ -697,7 +803,7 @@ fn svg_export_draws_a_filter_too_long_to_read_back_as_an_image() {
     assert!(out.contains("<image") && !out.contains("<filter"), "{} bytes", out.len());
     let (back, warnings) = vectorcraft_svg::import_with_report(&out).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
-    let again = vectorcraft_render::Renderer::new().render_region(&back, vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+    let again = vectorcraft_render::Renderer::new().render_region(&back, craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
     let px = again.pixel(100, 100);
     assert!(px[0] > 240 && px[1] < 15 && px[2] < 15, "{px:?}");
 }

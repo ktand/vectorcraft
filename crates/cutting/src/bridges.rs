@@ -10,9 +10,9 @@
 
 use std::collections::BTreeMap;
 
+use craft_geom::{BezPath, FillRule, PathData, PathEl, Point, Rect, Shape, SubPath, shapes};
+use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean, try_unite_all};
 use vectorcraft_doc::{Document, NodeId};
-use vectorcraft_geom::{BezPath, FillRule, PathData, PathEl, Point, Rect, Shape, SubPath, shapes};
-use vectorcraft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean, try_unite_all};
 
 use crate::placement::MM_PER_PT;
 
@@ -116,7 +116,7 @@ pub(crate) fn shrunk(area: &PathData, by: f64) -> Result<PathData, String> {
     if area.bounds().is_none_or(|b| !(by.is_finite() && by * 2.0 < b.width().min(b.height()))) {
         return Ok(PathData::new(vec![]));
     }
-    let band = vectorcraft_pathops::outline_stroke(area, 2.0 * by, vectorcraft_pathops::Cap::Round, vectorcraft_pathops::Join::Round, 4.0);
+    let band = craft_pathops::outline_stroke(area, 2.0 * by, craft_pathops::Cap::Round, craft_pathops::Join::Round, 4.0);
     try_boolean(area, FillRule::NonZero, &band, FillRule::NonZero, BoolOp::Difference, DEFAULT_PRECISION)
         .map_err(|e| format!("the inside couldn't be worked out: {e}"))
 }
@@ -233,7 +233,7 @@ mod tests {
         let b = bridged(&d, &ids, Options { width_mm: mm(10.0), direction: Direction::Vertical }).unwrap();
         assert_eq!((b.bridges, b.unbridged), (2, 0), "{b:?}");
         assert_eq!(b.path.subpaths.len(), 2, "two halves, no hole left");
-        let area = vectorcraft_pathops::area(&b.path, FillRule::NonZero).abs();
+        let area = craft_pathops::area(&b.path, FillRule::NonZero).abs();
         assert!((area - (100.0 * 100.0 - 60.0 * 60.0 - 2.0 * 10.0 * 20.0)).abs() < 1.0, "{area}");
         let h = bridged(&d, &ids, Options { width_mm: mm(10.0), direction: Direction::Horizontal }).unwrap();
         assert_eq!((h.bridges, h.path.subpaths.len()), (2, 2));

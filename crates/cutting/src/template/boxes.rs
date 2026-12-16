@@ -1,7 +1,7 @@
 //! Fork: boxes of our own geometry (C15.2): a tray with a separate lid that slides down over it,
 //! and a pillow box. The open tray they build on is in the parent module.
 
-use vectorcraft_geom::{Affine, PathData};
+use craft_geom::{Affine, PathData};
 
 use super::{Edge, Kind, Net, P, Param, THICKNESS, Unit, Values, polygon, tray};
 
@@ -204,7 +204,7 @@ mod tests {
         // The four curved folds reach 15 mm into the body, the cut 15 mm out of it.
         let curved: Vec<_> = net.folds.subpaths.iter().skip(2).collect();
         assert_eq!(curved.len(), 4);
-        use vectorcraft_geom::ParamCurve;
+        use craft_geom::ParamCurve;
         for s in curved {
             let y = s.anchors[0].p.y;
             let pts: Vec<_> =
@@ -212,6 +212,7 @@ mod tests {
             // Into the body: down from the top end (y 15), up from the bottom (y 135).
             let into = pts.iter().map(|p| if y < 75.0 { p.y - y } else { y - p.y }).fold(f64::MIN, f64::max);
             assert!((into - 15.0).abs() < 0.01, "{y}: {into}");
+            assert!(pts.len() >= 9, "sampled along the fold: {}", pts.len());
             assert!(pts.iter().all(|p| if y < 75.0 { p.y >= y - 1e-9 } else { p.y <= y + 1e-9 }), "{y}");
         }
         assert!(PILLOW.make(&values(&PILLOW, &[("widthMm", 20.0), ("depthMm", 30.0)], false).unwrap()).is_err());

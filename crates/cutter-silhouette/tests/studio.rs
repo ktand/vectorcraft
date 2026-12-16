@@ -67,6 +67,15 @@ proptest! {
 
     #[test]
     fn any_text_reads_safely(text in "(?s).{0,400}") {
-        let _ = import(&text, "cameo4", Depth::File);
+        // An answer within the limits or an error that says why, never a panic.
+        match import(&text, "cameo4", Depth::File) {
+            Ok(got) => {
+                prop_assert!(got.materials.len() <= MAX_MATERIALS);
+                for m in &got.materials {
+                    prop_assert!(!m.name.is_empty() && m.name.chars().count() <= MAX_NAME, "{:?}", m.name);
+                }
+            }
+            Err(why) => prop_assert!(!why.is_empty()),
+        }
     }
 }

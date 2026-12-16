@@ -128,12 +128,14 @@ impl<'a> Reader<'a> {
             // section inside it would replace the file's own.
             if self.subreader_depth == 0 {
                 self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names);
+                self.read_arrowheads();
             }
             return Ok(());
         }
         if m == "BeginArtStyleList" {
             let section = self.section("EndArtStyleList")?;
             self.style_list = crate::import::ai::style::art_style_list(section);
+            self.style_list_filled = Some(section.iter().any(|b| !b.is_ascii_whitespace()));
             return Ok(());
         }
         if m == "BeginPalette" {
@@ -181,11 +183,14 @@ impl<'a> Reader<'a> {
         if line.starts_with("AI5_BeginRaster") {
             // An `XG` outside a raster object names no image in it.
             self.image_link = None;
+            self.images_incomplete |= self.raster.is_some();
             self.raster = Some(Raster::default());
         } else if line.starts_with("AI5_EndRaster") {
             // A file `XG` named in this raster object is no later one's.
             self.image_link = None;
-            if let Some(Raster { operands: Some(vals), mut samples, half, max, ink, .. }) = self.raster.take() {
+            let raster = self.raster.take();
+            self.images_incomplete |= raster.as_ref().is_some_and(|r| r.operands.is_none() && !r.header_read);
+            if let Some(Raster { operands: Some(vals), mut samples, half, max, ink, .. }) = raster {
                 end_hex(&mut samples, half, max);
                 // The image's ink (`XC`) stays for `image_from` to read.
                 self.raster = Some(Raster { ink, ..Raster::default() });
@@ -398,6 +403,7 @@ impl<'a> Reader<'a> {
         sub.gradients = std::mem::take(&mut self.gradients);
         sub.global_names = std::mem::take(&mut self.global_names);
         sub.styles = std::mem::take(&mut self.styles);
+        sub.arrowheads = std::mem::take(&mut self.arrowheads);
         sub.nodes = self.nodes;
         sub.template = self.template;
         self.lend_budgets(&mut sub);
@@ -408,6 +414,7 @@ impl<'a> Reader<'a> {
         self.names.absorb(std::mem::take(&mut sub.names));
         self.global_names = std::mem::take(&mut sub.global_names);
         self.styles = std::mem::take(&mut sub.styles);
+        self.arrowheads = std::mem::take(&mut sub.arrowheads);
         // Unread art in the definition, hidden or not, leaves the tile incomplete.
         let whole = read.is_ok()
             && sub.unsupported.is_empty()
@@ -429,6 +436,7 @@ impl<'a> Reader<'a> {
         sub.gradients = std::mem::take(&mut self.gradients);
         sub.global_names = std::mem::take(&mut self.global_names);
         sub.styles = std::mem::take(&mut self.styles);
+        sub.arrowheads = std::mem::take(&mut self.arrowheads);
         sub.nodes = self.nodes;
         sub.template = self.template;
         self.lend_budgets(&mut sub);
@@ -444,6 +452,7 @@ impl<'a> Reader<'a> {
         self.gradients = std::mem::take(&mut sub.gradients);
         self.global_names = std::mem::take(&mut sub.global_names);
         self.styles = std::mem::take(&mut sub.styles);
+        self.arrowheads = std::mem::take(&mut sub.arrowheads);
         self.names.absorb(std::mem::take(&mut sub.names));
         let whole = read.is_ok()
             && sub.unsupported.is_empty()
@@ -515,8 +524,17 @@ impl<'a> Reader<'a> {
     /// Keep the pattern `sub` read, when it read it `whole`, as a pattern swatch; `v7` when it was
     /// defined in the version 7 form.
     fn keep_pattern(&mut self, mut sub: Reader<'_>, whole: bool, v7: bool) {
-        let (Some(head), Some(frame)) = (sub.pattern.take(), sub.frames.pop()) else { return };
-        let Some(tile) = head.tile.filter(|t| whole && sane(*t) && t.width() > 0.0 && t.height() > 0.0 && !frame.children.is_empty()) else {
+        // Both open rasters and images dropped earlier leave the tile incomplete.
+        let whole = whole && sub.raster.is_none() && !sub.images_incomplete;
+        let Some(head) = sub.pattern.take() else { return };
+        let tile = head.tile.filter(|t| whole && sane(*t) && t.width() > 0.0 && t.height() > 0.0);
+        let Some((tile, frame)) = tile.zip(sub.frames.pop()).filter(|(_, frame)| !frame.children.is_empty()) else {
+            // A later definition owns the name even when its artwork cannot be kept.
+            self.pattern_tiles.remove(&head.name);
+            self.v7_patterns.remove(&head.name);
+            let shown = self.global_names.get(Global::Pattern, &head.name);
+            self.doc.patterns.retain(|p| p.name != shown);
+            self.pattern_looks.remove(shown);
             return;
         };
         let art: Vec<Arc<Node>> = frame
@@ -597,6 +615,7 @@ impl<'a> Reader<'a> {
         sub.gradients = std::mem::take(&mut self.gradients);
         sub.global_names = std::mem::take(&mut self.global_names);
         sub.styles = std::mem::take(&mut self.styles);
+        sub.arrowheads = std::mem::take(&mut self.arrowheads);
         sub.pattern_tiles = std::mem::take(&mut self.pattern_tiles);
         sub.v7_patterns.clone_from(&self.v7_patterns);
         sub.nodes = self.nodes;
@@ -607,6 +626,7 @@ impl<'a> Reader<'a> {
         self.gradients = std::mem::take(&mut sub.gradients);
         self.global_names = std::mem::take(&mut sub.global_names);
         self.styles = std::mem::take(&mut sub.styles);
+        self.arrowheads = std::mem::take(&mut sub.arrowheads);
         self.pattern_tiles = std::mem::take(&mut sub.pattern_tiles);
         self.names.absorb(std::mem::take(&mut sub.names));
         // Art stopped by a trailer, or with an array, type, image, placed file, gradient mesh or
@@ -620,15 +640,20 @@ impl<'a> Reader<'a> {
             || sub.mesh.is_some()
             || sub.gradient_def.is_some();
         let head = sub.symbol.take().unwrap_or_default();
-        let registration = head.registration;
+        let (registration, dynamic) = (head.registration, head.dynamic);
         let measured = read.is_ok() && !open && sub.unsupported.is_empty() && sub.unknown.is_empty() && sub.frames.len() == 1;
         let Some(frame) = sub.frames.pop().filter(|_| measured) else { return };
         let mut kids = frame.children;
-        // Where a symbol's art puts a pattern's tiles isn't known.
-        let whole = !head.left_out && sub.unread.is_empty() && sub.hidden_unread.is_empty() && !kids.iter().any(|n| paints_pattern(n, 0));
+        // Unmarked foreign symbols do not declare the coordinate convention of their patterns.
+        // Our writer explicitly declares symbol-art space, so those definitions can retain paint.
+        let whole = !head.left_out
+            && !sub.images_incomplete
+            && sub.unread.is_empty()
+            && sub.hidden_unread.is_empty()
+            && (head.pattern_space || !kids.iter().any(|n| paints_pattern(n, 0)));
         if !whole {
             let boxes = self.doc.symbol_boxes();
-            let bounds = kids.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, n.visual_bounds_with(&boxes)));
+            let bounds = kids.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.visual_bounds_with(&boxes)));
             drop(boxes);
             if let Some(b) = bounds.filter(|b| sane(*b) && b.area() > 0.0) {
                 self.symbol_bounds.insert(name, b);
@@ -662,7 +687,7 @@ impl<'a> Reader<'a> {
             }
         }
         let named = self.unique_symbol_name(if name.is_empty() { "Symbol" } else { &name });
-        self.doc.symbols.push(Symbol { name: named.clone(), art: Arc::new(art), dynamic: false });
+        self.doc.symbols.push(Symbol { name: named.clone(), art: Arc::new(art), dynamic });
         if let Some(reg) = registration.and_then(symbol_registration) {
             self.doc.set_symbol_registration(&named, reg);
         }
@@ -788,6 +813,7 @@ impl<'a> Reader<'a> {
         // version 7 form, lent.
         sub.gradients = std::mem::take(&mut self.gradients);
         sub.styles = std::mem::take(&mut self.styles);
+        sub.arrowheads = std::mem::take(&mut self.arrowheads);
         sub.pattern_tiles = std::mem::take(&mut self.pattern_tiles);
         sub.v7_patterns = std::mem::take(&mut self.v7_patterns);
         sub.global_names = std::mem::take(&mut self.global_names);
@@ -799,6 +825,7 @@ impl<'a> Reader<'a> {
         self.nodes = sub.nodes;
         self.gradients = std::mem::take(&mut sub.gradients);
         self.styles = std::mem::take(&mut sub.styles);
+        self.arrowheads = std::mem::take(&mut sub.arrowheads);
         self.pattern_tiles = std::mem::take(&mut sub.pattern_tiles);
         self.v7_patterns = std::mem::take(&mut sub.v7_patterns);
         self.global_names = std::mem::take(&mut sub.global_names);
@@ -837,11 +864,13 @@ impl<'a> Reader<'a> {
     }
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends
-    /// and checking envelopes ([`Reader::take_back_budgets`] takes back what is left).
+    /// and checking envelopes and aligned dashes ([`Reader::take_back_budgets`] takes back what is
+    /// left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
+        sub.dash_checks = self.dash_checks;
     }
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
@@ -849,6 +878,7 @@ impl<'a> Reader<'a> {
         self.blend_budget = sub.blend_budget;
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
+        self.dash_checks = sub.dash_checks;
     }
 
     /// In a pattern's definition, the operands of its first operator start with its head,

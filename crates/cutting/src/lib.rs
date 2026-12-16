@@ -22,6 +22,7 @@
 //! - [`build_job`]: all of it, a document to a validated [`CutJob`]. The document isn't changed:
 //!   the job is made from it each time.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod align;
 pub mod bleed;
@@ -412,8 +413,8 @@ mod tests {
     /// the full speed; off, one operation.
     #[test]
     fn small_details_are_cut_slower() {
+        use craft_geom::{Rect, shapes};
         use vectorcraft_doc::{Appearance, Node};
-        use vectorcraft_geom::{Rect, shapes};
         let mut d = Document::new(500.0, 500.0);
         let layer = d.layers[0].id;
         for r in [Rect::new(10.0, 10.0, 200.0, 200.0), Rect::new(250.0, 10.0, 265.0, 25.0)] {
@@ -435,8 +436,8 @@ mod tests {
     /// C18.10: with alignment marks, each group ends with the same cross.
     #[test]
     fn every_group_has_the_cross() {
+        use craft_geom::{Rect, shapes};
         use vectorcraft_doc::{Appearance, LayerColor, Node};
-        use vectorcraft_geom::{Rect, shapes};
         let mut d = Document::new(500.0, 500.0);
         let bottom = d.layers[0].id;
         let top = Node::layer(d.alloc_id(), "Second", LayerColor::Preset(1));
@@ -463,8 +464,8 @@ mod tests {
     /// Grouped by layer: a group a layer, bottom first, each one's paths together.
     #[test]
     fn grouped_by_layer_the_layers_go_one_after_the_other() {
+        use craft_geom::{Rect, shapes};
         use vectorcraft_doc::{Appearance, LayerColor, Node};
-        use vectorcraft_geom::{Rect, shapes};
         let mut d = Document::new(500.0, 500.0);
         let bottom = d.layers[0].id;
         let top = Node::layer(d.alloc_id(), "Second", LayerColor::Preset(1));
@@ -489,10 +490,10 @@ mod tests {
     /// settings.
     #[test]
     fn each_group_is_cut_with_its_own_setup() {
+        use craft_geom::{Rect, shapes};
         use vectorcraft_color::{Color, Paint};
         use vectorcraft_cutjob::{GroupSetup, Grouping, builtin_materials};
         use vectorcraft_doc::{Appearance, LayerColor, Node};
-        use vectorcraft_geom::{Rect, shapes};
         let mut d = Document::new(500.0, 500.0);
         let bottom = d.layers[0].id;
         let gold = Node::layer(d.alloc_id(), "Gold", LayerColor::Preset(1));
@@ -529,8 +530,8 @@ mod tests {
     /// (node 0), with that group's cut.
     #[test]
     fn weeding_follows_each_group() {
+        use craft_geom::{Rect, shapes};
         use vectorcraft_doc::{Appearance, LayerColor, Node};
-        use vectorcraft_geom::{Rect, shapes};
         let mut d = Document::new(500.0, 500.0);
         let bottom = d.layers[0].id;
         let top = Node::layer(d.alloc_id(), "Second", LayerColor::Preset(1));

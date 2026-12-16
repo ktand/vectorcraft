@@ -18,9 +18,9 @@
 //! the folds are cut as dashes (perforated, so they bend), and the card is a rectangle round it all,
 //! `margin` larger. Everything is in document points (y down); the engine adds it as a group.
 
+use craft_geom::{BezPath, FillRule, PathData, PathEl, Point, Rect, SubPath, shapes};
+use craft_pathops::try_unite_all;
 use vectorcraft_doc::{Document, NodeId};
-use vectorcraft_geom::{BezPath, FillRule, PathData, PathEl, Point, Rect, SubPath, shapes};
-use vectorcraft_pathops::try_unite_all;
 
 use crate::placement::MM_PER_PT;
 
@@ -232,7 +232,7 @@ fn rect(r: Rect) -> PathData {
 /// `p` flattened into closed rings (the first point again at the end).
 fn polylines(p: &BezPath) -> Vec<Vec<Point>> {
     let mut out: Vec<Vec<Point>> = vec![];
-    vectorcraft_geom::flatten(p.elements().iter().copied(), FLAT_PT, |el| match el {
+    craft_geom::flatten(p.elements().iter().copied(), FLAT_PT, |el| match el {
         PathEl::MoveTo(a) => out.push(vec![a]),
         PathEl::LineTo(a) => {
             if let Some(last) = out.last_mut() {
@@ -402,8 +402,9 @@ mod tests {
         // The cut is open: the struts' tops and the base's bottom join the card.
         assert!(!p.cuts.is_empty() && p.cuts.subpaths.iter().all(|s| !s.closed));
         for s in &p.cuts.subpaths {
-            for w in s.anchors.windows(2) {
-                let (a, c) = (w[0].p, w[1].p);
+            let points: Vec<_> = s.anchors.iter().map(|a| a.p).collect();
+            for w in points.windows(2) {
+                let (a, c) = (w[0], w[1]);
                 assert!(!((a.y - floor).abs() < 1e-6 && (c.y - floor).abs() < 1e-6), "the base's bottom isn't cut");
                 assert!(!((a.y - back).abs() < 1e-6 && (c.y - back).abs() < 1e-6), "the strut's top isn't cut");
             }
@@ -417,13 +418,13 @@ mod tests {
     #[test]
     fn each_part_is_held_and_holes_are_cut() {
         let mm = 1.0 / MM_PER_PT;
-        let ring = vectorcraft_pathops::try_boolean(
+        let ring = craft_pathops::try_boolean(
             &square(0.0, 0.0, 30.0 * mm),
             FillRule::NonZero,
             &square(10.0 * mm, 10.0 * mm, 10.0 * mm),
             FillRule::NonZero,
-            vectorcraft_pathops::BoolOp::Difference,
-            vectorcraft_pathops::DEFAULT_PRECISION,
+            craft_pathops::BoolOp::Difference,
+            craft_pathops::DEFAULT_PRECISION,
         )
         .unwrap();
         let mut both = ring.clone();
@@ -480,6 +481,7 @@ mod tests {
         let near = |v: &[f64], y: f64| v.iter().any(|w| (w - y).abs() < 1e-6);
         assert!(near(&left, 0.0) && near(&right, 20.0 * mm), "each strut folds with its own design's top: {left:?} {right:?}");
         let card = p.card.bounds().unwrap().inflate(1e-6, 1e-6);
+        assert!(!p.cuts.subpaths.is_empty() && !p.folds.subpaths.is_empty());
         assert!(p.cuts.subpaths.iter().chain(&p.folds.subpaths).flat_map(|s| &s.anchors).all(|a| card.contains(a.p)));
     }
 

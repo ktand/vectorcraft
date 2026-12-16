@@ -6,9 +6,9 @@
 //! places the turned artboard's top-left corner. Document points become millimetres
 //! (25.4 / 72 each); the document's y axis already grows down, as the mat's does toward the user.
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_cutjob::{CuttingSettings, MatGeometry, Orientation, RectMm};
 use vectorcraft_doc::Document;
-use vectorcraft_geom::{Affine, Rect};
 
 /// Millimetres per point.
 pub const MM_PER_PT: f64 = 25.4 / 72.0;
@@ -72,7 +72,7 @@ pub fn place(s: &CuttingSettings, d: &Document) -> Option<Placement> {
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
 
     use super::*;
 

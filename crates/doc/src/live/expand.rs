@@ -1,5 +1,5 @@
 use super::envelope::{EnvelopeOptions, PreserveShape, expand_envelope};
-use super::mesh::GradientMesh;
+use super::mesh::{GradientMesh, MeshPiece};
 use super::warp::map_nonlinear;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, Color, FillLayer, ImageObject, Node, NodeId, NodeKind, Paint, PathData, Point, Rect, SubPath, Vec2,
@@ -212,45 +212,74 @@ pub fn mesh_warp_cost(cells: usize) -> usize {
 /// partly transparent image keeps its own alpha there. More cells than [`MAX_GENERATED`] objects
 /// allow make an empty group.
 pub fn mesh_warp_image(n: &Node, im: &ImageObject, f: &dyn Fn(Point) -> Point, cells: usize, pixelated: bool, masked: bool) -> Node {
+    mesh_warp_image_with(n, im, f, cells, pixelated, masked, None)
+}
+
+/// [`mesh_warp_image`], each piece reaching `overlap` points past its edges when given.
+pub(crate) fn mesh_warp_image_with(
+    n: &Node,
+    im: &ImageObject,
+    f: &dyn Fn(Point) -> Point,
+    cells: usize,
+    pixelated: bool,
+    masked: bool,
+    overlap: Option<f64>,
+) -> Node {
     let k = cells.max(1);
     let mut g = n.clone();
     g.kind = NodeKind::Group { children: vec![], clip: false };
     g.knockout = crate::Knockout::On;
     if let Some(e) = g.extras_if_any() {
         e.colorize = None;
+        e.colorize_overprint = false;
+        e.colorize_opaque = false;
+        e.image_quad = None;
+        e.embedded_profile = false;
     }
     if mesh_warp_cost(k) > MAX_GENERATED {
         return g;
     }
-    // A grayscale image's fill color colorizes each piece; the group of pieces takes none.
-    let colorize = n.extras().colorize.clone();
-    // Each piece shows what the image shows: its color mask's masked pixels.
-    let color_mask = n.extras().color_mask.clone();
+    // A grayscale image's fill color colorizes each piece, overprinting and opaque as the image's
+    // does; the group of pieces takes none.
+    let (colorize, colorize_overprint, colorize_opaque) = (n.extras().colorize.clone(), n.extras().colorize_overprint, n.extras().colorize_opaque);
+    // Each piece shows what the image shows: its color mask's masked pixels, and its inks through
+    // the profile it shows them through.
+    let (color_mask, embedded_profile) = (n.extras().color_mask.clone(), n.extras().embedded_profile);
     let (pw, ph) = (im.width as f64, im.height as f64);
     let at = |i: usize, j: usize| Point::new(pw * i as f64 / k as f64, ph * j as f64 / k as f64);
+    // A distorted image's pixels reach the page through its projective map.
+    let to_page = n.image_map().filter(|_| n.is_distorted_image());
+    let place = |p: Point| to_page.and_then(|m| m.apply(p)).unwrap_or(im.xf * p);
     let mut pieces = Vec::with_capacity(2 * k * k);
     for j in 0..k {
         for i in 0..k {
             let s = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
-            let d = s.map(|p| f(im.xf * p));
+            let d = s.map(|p| f(place(p)));
             for t in [[0, 1, 2], [0, 2, 3]] {
                 let (st, dt) = (t.map(|v| s[v]), t.map(|v| d[v]));
                 let Some(xf) = affine_between(st, dt) else { continue };
                 let c = Point::new((dt[0].x + dt[1].x + dt[2].x) / 3.0, (dt[0].y + dt[1].y + dt[2].y) / 3.0);
-                let grow = (dt[0].distance(dt[1]).max(dt[1].distance(dt[2])) * 0.02).min(0.5);
-                let tri: Vec<Point> = dt
-                    .iter()
-                    .map(|p| {
-                        let v = *p - c;
-                        let len = v.hypot();
-                        if len > 1e-12 { *p + v * (grow / len) } else { *p }
-                    })
-                    .collect();
+                let tri: Vec<Point> = match overlap {
+                    Some(g) => grown_triangle(dt, g),
+                    None => {
+                        let grow = (dt[0].distance(dt[1]).max(dt[1].distance(dt[2])) * 0.02).min(0.5);
+                        dt.iter()
+                            .map(|p| {
+                                let v = *p - c;
+                                let len = v.hypot();
+                                if len > 1e-12 { *p + v * (grow / len) } else { *p }
+                            })
+                            .collect()
+                    }
+                };
                 let shape = PathData::single(SubPath::polyline(&tri, true));
                 let mut image = Node::new(n.id, NodeKind::Image(Box::new(ImageObject { xf, ..im.clone() })));
                 image.extras_mut().pixelated = pixelated;
                 image.extras_mut().colorize = colorize.clone();
+                image.extras_mut().colorize_overprint = colorize_overprint;
+                image.extras_mut().colorize_opaque = colorize_opaque;
                 image.extras_mut().color_mask = color_mask.clone();
+                image.extras_mut().embedded_profile = embedded_profile;
                 if masked {
                     // Preserve Shape Using Transparency: the triangle is the piece's alpha (a
                     // white opacity mask) instead of its clipping path.
@@ -272,6 +301,23 @@ pub fn mesh_warp_image(n: &Node, im: &ImageObject, f: &dyn Fn(Point) -> Point, c
     }
     g.kind = NodeKind::Group { children: pieces, clip: false };
     g
+}
+
+/// Triangle `t` with each side moved `g` outward: `t` scaled about its incenter. A corner moves
+/// at most 8 `g`, so a very thin triangle's sides move less than `g`.
+fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
+    let side = |i: usize| t[(i + 1) % 3].distance(t[(i + 2) % 3]);
+    let (a, b, c) = (side(0), side(1), side(2));
+    let perimeter = a + b + c;
+    let area = ((t[1] - t[0]).cross(t[2] - t[0]) / 2.0).abs();
+    if !(perimeter > 1e-12 && area > 0.0 && g.is_finite() && g > 0.0) {
+        return t.to_vec();
+    }
+    let center = Point::new((a * t[0].x + b * t[1].x + c * t[2].x) / perimeter, (a * t[0].y + b * t[1].y + c * t[2].y) / perimeter);
+    let r = 2.0 * area / perimeter;
+    let far = t.iter().map(|p| p.distance(center)).fold(0.0, f64::max);
+    let grow = (g / r).min(8.0 * g / far.max(1e-12));
+    t.iter().map(|p| center + (*p - center) * (1.0 + grow)).collect()
 }
 
 /// Distort Pattern Fills: path or compound path `n` with each visible pattern fill turned into the
@@ -353,17 +399,54 @@ pub fn is_live(n: &Node) -> bool {
     )
 }
 
+/// Is this drawn and written as evaluated art: a live object ([`is_live`]) or a distorted image
+/// ([`Node::image_quad`]), whose art is [`crate::image_quad::distorted_art`]. Effects and
+/// container paint treat a distorted image as an image, not as live art.
+pub fn is_drawn_live(n: &Node) -> bool {
+    is_live(n) || n.is_distorted_image()
+}
+
 /// Mesh tessellation as flat-filled paths (no stroke): each patch cut `n`×`n`, its quads joined
-/// where the colour hardly changes ([`GradientMesh::pieces`]).
+/// where the color hardly changes ([`GradientMesh::pieces`]).
 pub fn mesh_quad_nodes(m: &GradientMesh, n: usize) -> Vec<Node> {
-    m.pieces(n)
+    mesh_piece_nodes(m, m.pieces(n))
+}
+
+/// Turn the mesh pieces into filled paths and carry over their source inks.
+pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
+    let mut patch = None;
+    let mut sources = None;
+    pieces
         .into_iter()
         .map(|q| {
+            // Pieces of one patch share attribution, including after envelopes move them.
+            if patch != Some(q.patch) {
+                let (r, c) = q.patch;
+                sources = crate::symbol_overrides::source_inks(|| {
+                    [m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)]
+                        .into_iter()
+                        .map(|i| {
+                            let p = &m.points[i];
+                            (p.color, p.swatch.clone().filter(|_| p.tint > 0.0))
+                        })
+                        .collect()
+                });
+                patch = Some(q.patch);
+            }
+            let lost = sources
+                .as_ref()
+                .filter(|s| matches!(q.paint, Paint::Solid { swatch: None, .. }) && s.iter().any(|(_, name)| name.is_some()))
+                .cloned();
             let mut ap = Appearance::default();
-            let mut fl = FillLayer::new(Paint::solid(q.color));
+            let mut fl = FillLayer::new(q.paint);
+            fl.source_inks = sources.clone();
             fl.opacity = q.opacity;
             ap.items.push(AppearanceItem::Fill(fl));
-            Node::path(NodeId(0), PathData::single(SubPath::polyline(&q.pts, true)), ap)
+            let mut node = Node::path(NodeId(0), PathData::single(SubPath::polyline(&q.pts, true)), ap);
+            if lost.is_some() {
+                node.extras_mut().mesh_ink_sources = lost;
+            }
+            node
         })
         .collect()
 }
@@ -386,13 +469,14 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
         NodeKind::Envelope { content, kind, fidelity, options, frame, .. } => expand_envelope(content, kind, *fidelity, *options, **frame, hooks),
         NodeKind::Mesh(m) => mesh_quad_nodes(m, 8),
         NodeKind::Repeat(r) => r.expand(hooks.symbols),
-        NodeKind::PlacedDocument(p) => p.art(n),
+        NodeKind::PlacedDocument(p) => p.art_in(n, hooks.symbols),
         NodeKind::Intertwine { children } => crate::intertwine::expand(children),
+        NodeKind::Image(_) => vec![crate::image_quad::distorted_art(n).unwrap_or_else(|| n.clone())],
         _ => vec![n.clone()],
     }
 }
 
-/// A live object evaluated into a plain group (keeping the object's id, name and transparency).
+/// A live object evaluated into a group (keeping the object's id, name and transparency).
 pub fn expanded_group(n: &Node, outline: Outliner) -> Node {
     expanded_group_hooks(n, outline.into())
 }
@@ -400,8 +484,22 @@ pub fn expanded_group(n: &Node, outline: Outliner) -> Node {
 /// [`expanded_group`] with [`Hooks`].
 pub fn expanded_group_hooks(n: &Node, hooks: Hooks) -> Node {
     let _generating = Generating::enter();
-    let children = expand_live_hooks(n, hooks).into_iter().map(Arc::new).collect();
-    let mut g = Node::new(n.id, NodeKind::Group { children, clip: false });
+    expanded_group_with_children(n, expand_live_hooks(n, hooks))
+}
+
+/// `n` evaluated into a group of `expanded`, with `n`'s id, name, visibility, lock, transparency
+/// and opacity mask. Its effects and other extras are left to the caller.
+pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
+    let mut g = if matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, crate::RepeatKind::Repeater(grid) if grid.clipped))
+        && expanded.len() == 1
+        && expanded[0].clips()
+    {
+        let mut clip = expanded.remove(0);
+        clip.id = n.id;
+        clip
+    } else {
+        Node::new(n.id, NodeKind::Group { children: expanded.into_iter().map(Arc::new).collect(), clip: false })
+    };
     g.name = n.name.clone();
     g.visible = n.visible;
     g.locked = n.locked;
@@ -428,8 +526,24 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// copy expanded on its own, so step counts capped one by one multiplied. Past it, live art
 /// expands to nothing.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
+    expand_deep_drawing(n, hooks, false)
+}
+
+/// Evaluate live art while retaining mounted placements for a writer that draws them in local space.
+pub fn expand_deep_mounted_hooks(n: &Node, hooks: Hooks) -> Node {
+    expand_deep_drawing(n, hooks, true)
+}
+
+fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     let _generating = Generating::enter();
-    let mut out = if is_live(n) {
+    if keep_mounted
+        && let NodeKind::PlacedDocument(p) = &n.kind
+        && hooks.symbols.and_then(|doc| doc.mounted_placement(p)).is_some()
+    {
+        // The writer charges the artwork when it draws this placement.
+        return n.clone();
+    }
+    let mut out = if is_drawn_live(n) {
         let g = expanded_group_hooks(n, hooks);
         if !Generating::charge(g.count()) {
             return Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
@@ -440,8 +554,13 @@ pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
     };
     if let Some(ch) = out.children_mut() {
         for c in ch.iter_mut() {
-            if subtree_has_live(c) {
-                *c = Arc::new(expand_deep_hooks(c, hooks));
+            // A distorted image with fills, strokes or effects of its own stays an image: whoever
+            // draws the art draws it with them, as it draws a distorted image anywhere else.
+            if c.is_distorted_image() && !(c.appearance.items.is_empty() && c.appearance.effects.is_empty()) {
+                continue;
+            }
+            if subtree_has_drawn_live(c) {
+                *c = Arc::new(expand_deep_drawing(c, hooks, keep_mounted));
             }
         }
     }
@@ -451,6 +570,17 @@ pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
 /// Most objects one evaluation of live art (an expansion, an envelope's mapping and everything
 /// inside them) may make.
 pub const MAX_GENERATED: usize = 4_000_000;
+
+/// Share one budget across a drawn expansion and the live objects it draws later.
+pub fn with_generation_budget<T>(limit: usize, run: impl FnOnce() -> T) -> T {
+    let _generating = Generating::with_limit(limit);
+    run()
+}
+
+/// Charge deferred artwork drawn inside a generation budget.
+pub fn charge_generated(n: usize) -> bool {
+    Generating::charge(n)
+}
 
 std::thread_local! {
     /// What is left of [`MAX_GENERATED`] for the evaluation running on this thread; `None` outside
@@ -463,9 +593,13 @@ struct Generating(bool);
 
 impl Generating {
     fn enter() -> Self {
+        Self::with_limit(MAX_GENERATED)
+    }
+
+    fn with_limit(limit: usize) -> Self {
         let outermost = GENERATED_LEFT.get().is_none();
         if outermost {
-            GENERATED_LEFT.set(Some(MAX_GENERATED));
+            GENERATED_LEFT.set(Some(limit.min(MAX_GENERATED)));
         }
         Self(outermost)
     }
@@ -497,6 +631,13 @@ pub fn subtree_has_live(n: &Node) -> bool {
     any
 }
 
+/// Does `n` or any descendant draw as evaluated art ([`is_drawn_live`])?
+fn subtree_has_drawn_live(n: &Node) -> bool {
+    let mut any = false;
+    n.walk(&mut |c| any |= is_drawn_live(c));
+    any
+}
+
 /// Largest stroke outset in a subtree (for visual bounds of envelopes, blends and repeats, and the
 /// reach of symbol art), type's character strokes included as type's own visual bounds measure them
 /// ([`crate::TextObject::char_stroke_outset`]): in an envelope they paint at their own weight
@@ -504,11 +645,11 @@ pub fn subtree_has_live(n: &Node) -> bool {
 /// `symbols`, the outsets in the art of the symbols its instances show count too
 /// ([`crate::symbols::ArtBox::reach`]), grown by [`crate::SymbolBoxes::brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
-/// does.
+/// does. Unpainted Repeater boundary subtrees are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
     let mut o = 0.0f64;
     for n in nodes {
-        n.walk(&mut |c| {
+        n.walk_art(&mut |c| {
             o = o.max(c.appearance.outset());
             if let NodeKind::Text(t) = &c.kind {
                 o = o.max(t.char_stroke_outset());

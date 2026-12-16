@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use vectorcraft_geom::PathData;
+use craft_geom::PathData;
 
 use super::{Edge, Net, P, polygon};
 

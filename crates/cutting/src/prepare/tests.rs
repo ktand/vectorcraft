@@ -1,6 +1,6 @@
+use craft_geom::{BezPath, Point, Rect, Shape, shapes};
 use vectorcraft_cutjob::CuttingSettings;
 use vectorcraft_doc::Document;
-use vectorcraft_geom::{BezPath, Point, Rect, Shape, shapes};
 
 use super::*;
 use crate::placement::{MM_PER_PT, place};

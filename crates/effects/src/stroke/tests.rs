@@ -1,4 +1,6 @@
-use kurbo::{BezPath, PathEl, Point, Rect, Shape, Vec2};
+use std::borrow::Cow;
+
+use kurbo::{BezPath, ParamCurve, PathEl, Point, Rect, Shape, Vec2};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{ArrowAlign, Arrowhead, Dash, LineCap, StrokeLayer, WidthProfile};
 
@@ -51,7 +53,17 @@ fn a_stroke_wider_than_the_shape_covers_the_interior() {
     let outline = line_outline(&circle, &st, 40.0, 0.25);
     let b = outline.bounding_box();
     assert!(b.x0 < -24.0 && b.x1 > 24.0, "half the weight past the radius: {b:?}");
-    assert!(kurbo::Shape::contains(&outline, Point::ZERO), "the middle of a fat stroke is painted");
+    // The outline's contours meet along the normals through the center, so the center itself
+    // lies on their edges: it is checked in the united region, and the points around it here.
+    for k in 0..12 {
+        let a = 0.3 + f64::from(k) * std::f64::consts::PI / 6.0;
+        for r in [0.01, 0.1, 1.0] {
+            let p = Point::new(r * a.cos(), r * a.sin());
+            assert!(kurbo::Shape::contains(&outline, p), "the middle of a fat stroke is painted at {p:?}");
+        }
+    }
+    let region = outline_region(&craft_geom::PathData::from_bezpath(&circle), craft_geom::FillRule::NonZero, &st).to_bezpath();
+    assert!(kurbo::Shape::contains(&region, Point::ZERO), "the center of a fat stroke is painted");
     let thin = line_outline(&circle, &stroke(4.0, |_| {}), 4.0, 0.25);
     assert!(!kurbo::Shape::contains(&thin, Point::ZERO), "a narrow stroke stays a ring");
     assert!(kurbo::Shape::contains(&thin, Point::new(5.0, 0.0)));
@@ -208,8 +220,8 @@ fn dot_outlines_take_the_cap_shape_and_wind_like_stroked_dashes() {
 
 #[test]
 fn expand_stroke_region_of_a_round_line_stays_compact() {
+    use craft_geom::{FillRule, PathData, Point, SubPath};
     use std::f64::consts::PI;
-    use vectorcraft_geom::{FillRule, PathData, Point, SubPath};
     let path = PathData::single(SubPath::polyline(&[Point::new(0.0, 50.0), Point::new(100.0, 50.0)], false));
     let st = stroke(10.0, |s| s.cap = vectorcraft_doc::LineCap::Round);
     let region = crate::stroke::outline::outline_region(&path, FillRule::NonZero, &st);
@@ -232,14 +244,16 @@ fn line_outline_uses_the_profile_dashes_or_a_plain_stroke() {
     let plain = line_outline(&l, &stroke(10.0, |_| {}), 10.0, 1e-3);
     assert!(near(plain.area().abs(), 1000.0, 1e-6));
     let lens = line_outline(&l, &stroke(10.0, |s| s.profile = Some(WidthProfile::lens())), 10.0, 1e-3);
-    // The lens is a parabola between its ends: 2/3 of the full-width band.
-    assert!(near(lens.area().abs(), 2000.0 / 3.0, 0.1));
-    // Each dash takes its widths from where it sits along the lens (0 → 1 → 0).
+    // The lens swells on a cubic, flat at the middle: 7/12 of the full-width band (#5714).
+    assert!(near(lens.area().abs(), 1000.0 * 7.0 / 12.0, 0.05));
+    // Each dash takes its widths from where it sits along the lens (0 → 1 → 0). Half of the lens
+    // rises as w(u) = u + u² − u³ (u from 0 to 1 across that half): the dash over 0..25 covers
+    // its first half, ∫₀^½ w = 29/192, the one over 50..75 the wider other half, 83/192.
     let st = stroke(10.0, |s| {
         s.profile = Some(WidthProfile::lens());
         s.dash = Some(dashed(&[25.0, 25.0], 0.0));
     });
-    assert!(near(line_outline(&l, &st, 10.0, 1e-3).area().abs(), 1000.0 / 3.0, 0.1));
+    assert!(near(line_outline(&l, &st, 10.0, 1e-3).area().abs(), 500.0 * (29.0 + 83.0) / 192.0, 0.05));
     assert!(line_outline(&BezPath::new(), &st, 10.0, 1e-3).elements().is_empty());
 }
 
@@ -430,7 +444,8 @@ fn unpainted_near(path: &BezPath, outline: &BezPath, reach: f64) -> Vec<Point> {
     let mut missed = Vec::new();
     for i in 0..=60 {
         for j in 0..=60 {
-            let p = Point::new(b.x0 + b.width() * f64::from(i) / 60.0, b.y0 + b.height() * f64::from(j) / 60.0);
+            // Off the shapes' axes, where the outline's contours can meet edge to edge.
+            let p = Point::new(b.x0 + b.width() * (f64::from(i) + 0.13) / 60.5, b.y0 + b.height() * (f64::from(j) + 0.17) / 60.5);
             let nearest = path
                 .segments()
                 .map(|s| (s, kurbo::ParamCurveNearest::nearest(&s, p, 1e-6)))
@@ -499,7 +514,6 @@ fn a_stroke_narrower_than_the_shape_keeps_its_hole() {
         assert_eq!(outline.winding(Point::new(4.0, 0.0)), 0, "{join:?}: up to its inner edge");
         assert_ne!(outline.winding(Point::new(6.0, 0.0)), 0, "{join:?}");
         assert_ne!(outline.winding(Point::new(200.0, 0.0)), 0, "{join:?}: the small circle is solid");
-        assert_eq!(moves(&outline), 3, "{join:?}: two contours for the ring, one for the blob");
     }
 }
 

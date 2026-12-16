@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, Shape, shapes};
 use serde_json::json;
 use vectorcraft_doc::text::{CharStyle, TextObject};
 use vectorcraft_doc::{Appearance, Effect, ImageObject, NodeId, Symbol};
-use vectorcraft_geom::{Affine, Point, Rect, Shape, shapes};
 
 use super::*;
 

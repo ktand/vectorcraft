@@ -28,7 +28,7 @@
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use vectorcraft_geom::{PathData, SubPath};
+use craft_geom::{PathData, SubPath};
 
 use super::{Edge, Kind, Net, P, Param, THICKNESS, Unit, Values, polygon};
 

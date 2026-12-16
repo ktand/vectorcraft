@@ -4,13 +4,13 @@
 //! rectangle it covers (`cut:puzzle`), so with it alone selected the command makes it again in
 //! place: other settings, or another seed (Randomize). One undo step.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_cutjob::Op;
 use vectorcraft_cutting::ops::{NS, PREFIX, set_own_op};
 use vectorcraft_cutting::puzzle::{Options, puzzle};
 use vectorcraft_doc::{Appearance, Document, ForeignAttribute, Node, NodeId, NodeKind};
-use vectorcraft_geom::Rect;
 
 use super::{CommandSpec, Result, Session, bad, check_numbers, cmd, has_doc};
 

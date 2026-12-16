@@ -41,6 +41,7 @@ fn the_job_cuts_inner_shapes_first_and_scores_before_cutting() {
     // In millimetres on the mat: the inner square's corners at 25 and 45 mm.
     let pts = j["job"]["paths"][1]["points"].as_array().unwrap();
     let xs: Vec<f64> = pts.iter().map(|p| p[0].as_f64().unwrap()).collect();
+    assert_eq!(xs.len(), 4, "the square's corners: {xs:?}");
     assert!(xs.iter().all(|x| (x - 25.0).abs() < 1e-6 || (x - 45.0).abs() < 1e-6), "{xs:?}");
     assert_eq!(j["stats"]["pathCount"], 3);
     assert!((j["stats"]["pathMm"].as_f64().unwrap() - (200.0 + 80.0 + 120.0)).abs() < 1e-6);
@@ -282,6 +283,7 @@ fn rollers_cut_down_the_mat_once() {
     let order = sources(&job(&mut s));
     let row_of = |id: u64| rows.iter().position(|r| r.contains(&id)).unwrap();
     let seq: Vec<usize> = order.iter().map(|id| row_of(*id)).collect();
+    assert!(seq.len() > 1 && seq.len() == rows.len() * 2, "every square cut: {seq:?}");
     assert!(seq.windows(2).all(|w| w[0] <= w[1]), "row by row: {seq:?}");
 }
 

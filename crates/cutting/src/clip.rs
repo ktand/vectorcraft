@@ -4,9 +4,9 @@
 //! shows; an open path is cut along the runs of it inside the region. The region is the one the
 //! renderer clips to ([`vectorcraft_effects::clip_outline`]), under its fill rule.
 
+use craft_geom::{BezPath, FillRule, PathData, PathEl, Point};
+use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean};
 use vectorcraft_doc::{Document, NodeId};
-use vectorcraft_geom::{BezPath, FillRule, PathData, PathEl, Point};
-use vectorcraft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean};
 
 use crate::geometry::subpaths;
 
@@ -41,7 +41,7 @@ pub fn clip(path: &BezPath, closed: bool, region: &Region) -> Option<Vec<(BezPat
 /// `p` flattened: its points, and for each subpath whether it is closed.
 fn polylines(p: &BezPath) -> Vec<Vec<Point>> {
     let mut out: Vec<Vec<Point>> = vec![];
-    vectorcraft_geom::flatten(p.elements().iter().copied(), FLAT_PT, |el| match el {
+    craft_geom::flatten(p.elements().iter().copied(), FLAT_PT, |el| match el {
         PathEl::MoveTo(a) => out.push(vec![a]),
         PathEl::LineTo(a) => {
             if let Some(last) = out.last_mut() {

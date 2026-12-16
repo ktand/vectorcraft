@@ -3,9 +3,9 @@
 //! third larger than their author meant. `cutting.scaleFromPixels` shrinks the whole document to
 //! the size its author's pixels give, and measures it in millimetres from then on.
 
+use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Scaling, Unit};
-use vectorcraft_geom::{Affine, Rect};
 
 use super::{CommandSpec, Result, Session, bad, check_numbers, cmd, f64_or};
 

@@ -4,9 +4,9 @@
 //! settings are set to the first and Clip to Mat turned on, so each cuts what lies on it up to
 //! its edges; the user cuts them one after another by choosing the artboard.
 
+use craft_geom::Rect;
 use vectorcraft_cutjob::{CuttingSettings, Orientation};
 use vectorcraft_doc::{Artboard, Document};
-use vectorcraft_geom::Rect;
 
 use crate::placement::MM_PER_PT;
 
@@ -124,7 +124,7 @@ mod tests {
     fn a_large_artboard_is_tiled_onto_mats() {
         let mut d = Document::new(600.0 / MM_PER_PT, 400.0 / MM_PER_PT);
         let layer = d.layers[0].id;
-        let line = vectorcraft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 590.0 / MM_PER_PT, 390.0 / MM_PER_PT));
+        let line = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 590.0 / MM_PER_PT, 390.0 / MM_PER_PT));
         let n = vectorcraft_doc::Node::path(d.alloc_id(), line, vectorcraft_doc::Appearance::default());
         d.insert(Some(layer), usize::MAX, n).unwrap();
         let region = d.artboards[0].rect;

@@ -10,6 +10,12 @@ pub(crate) mod send_window;
 
 use std::sync::Arc;
 
+use craft::behavior::dock::{Column, DockEdge, Group, Node, Workspace};
+use craft::ui::buttons::Button;
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft::ui::display::{Shade, Text};
+use craft::ui::layout_components::Row;
+use craft::ui::value_drag::Slider;
 use vectorcraft_cutjob::{CutJob, JobStats, Simulation};
 use vectorcraft_doc::Document;
 
@@ -57,34 +63,37 @@ struct Cached {
 /// panel (C14.9) is an icon of its own in a column of icons beside it, opened with a click, as
 /// the cutting apps keep theirs, in [`crate::panels::cutting::PANELS`]' order: the mat, what
 /// shapes the cut (contour to puzzle), then what lays it on the mat (tiles to Print & Cut).
-pub(crate) fn workspace_layout() -> craft_ui::docking::Layout<String> {
-    use craft_ui::docking::{Column, Group, Node};
-    let ui = crate::state::UiState { dock_tab: crate::state::DockTab::Layers, ..Default::default() };
-    let mut layout = crate::panel_docking::default_layout(&ui);
+pub(crate) fn workspace(tools_steps: u16) -> Workspace<String> {
+    let base = crate::panel_docking::builtin_workspace(&["layers"], tools_steps);
+    let mut layout = base.layout().clone();
     let ours = crate::panels::cutting::PANELS;
-    if let Some(Node::Split { second, .. }) = layout.root.as_mut()
-        && let Node::Dock { columns, .. } = second.as_mut()
-    {
-        for column in columns.iter_mut() {
-            for group in column.groups.iter_mut() {
-                group.panels.retain(|p| !ours.contains(&p.as_str()));
-                group.active = group.active.min(group.panels.len().saturating_sub(1));
-            }
-            column.groups.retain(|g| !g.panels.is_empty());
+    let Some(columns) = layout.root.as_mut().and_then(end_dock) else { return base };
+    for column in columns.iter_mut() {
+        for group in &mut column.groups {
+            group.panels.retain(|p| !ours.contains(&p.as_str()));
+            group.active = group.active.min(group.panels.len().saturating_sub(1));
         }
-        columns.retain(|c| !c.groups.is_empty());
-        let Some(main) = columns.first_mut() else { return layout };
-        if let Some(tabs) = main.groups.first_mut() {
-            tabs.height = Some(LAYERS_HEIGHT);
-        }
-        let Some((settings, features)) = ours.split_first() else { return layout };
-        main.groups.push(Group::new(vec![settings.to_string()], 0));
-        let width = main.width;
-        let mut icons = Column::new(features.iter().map(|p| Group::new(vec![p.to_string()], 0)).collect(), width);
-        icons.iconic = true;
-        columns.insert(1, icons);
+        column.groups.retain(|g| !g.panels.is_empty());
     }
-    layout
+    columns.retain(|c| !c.groups.is_empty());
+    let Some((settings, features)) = ours.split_first() else { return base };
+    let Some(main) = columns.first_mut() else { return base };
+    if let Some(tabs) = main.groups.first_mut() {
+        tabs.height = Some(LAYERS_HEIGHT);
+    }
+    main.groups.push(Group::new(vec![(*settings).to_string()], 0));
+    let icons = Column::new(features.iter().map(|p| Group::new(vec![(*p).to_string()], 0)).collect()).with_iconic(true);
+    columns.insert(1, icons);
+    Workspace::new(layout)
+}
+
+/// The columns of the dock at the window's end edge, where the panels are.
+fn end_dock(node: &mut Node<String>) -> Option<&mut Vec<Column<String>>> {
+    match node {
+        Node::Dock { side: DockEdge::End, columns, .. } => Some(columns),
+        Node::Split { first, second, .. } => end_dock(second).or_else(|| end_dock(first)),
+        _ => None,
+    }
 }
 
 /// The height Layers starts at in the Cutting workspace, points: about five rows.
@@ -217,45 +226,45 @@ pub(crate) fn playback_controls(ui: &mut egui::Ui, sim: &Simulation, compact: bo
     let total = sim.total_mm;
     let at = p.mm.unwrap_or(total);
     let starts = sim.path_starts_mm();
+    let pressed = |ui: &mut egui::Ui, label: &str| Button::new(label.to_string()).show(ui).clicked();
     let buttons = |ui: &mut egui::Ui, p: &mut Playback| {
         let play = if p.playing { tl!("Pause") } else { tl!("Play") };
-        if ui.button(play).clicked() {
+        if pressed(ui, play) {
             // Playing from the end starts again.
             let from = if at >= total { 0.0 } else { at };
             *p = Playback { mm: Some(from), playing: !p.playing, last: ctx.input(|i| i.time) };
         }
-        if ui.button(tl!("Previous")).clicked() {
+        if pressed(ui, tl!("Previous")) {
             let prev = starts.iter().rev().find(|s| **s < at - 1e-6).copied().unwrap_or(0.0);
             *p = Playback { mm: Some(prev), playing: false, ..*p };
         }
-        if ui.button(tl!("Next")).clicked() {
+        if pressed(ui, tl!("Next")) {
             let next = starts.iter().find(|s| **s > at + 1e-6).copied().unwrap_or(total);
             *p = Playback { mm: Some(next), playing: false, ..*p };
         }
-        if p.mm.is_some() && ui.button(tl!("Done")).clicked() {
+        if p.mm.is_some() && pressed(ui, tl!("Done")) {
             *p = Playback::default();
         }
     };
-    let slider = |ui: &mut egui::Ui, p: &mut Playback, width: f32| {
-        let mut v = p.mm.unwrap_or(total);
-        ui.spacing_mut().slider_width = width;
-        if crate::widgets::slider(ui, egui::Slider::new(&mut v, 0.0..=total.max(f64::MIN_POSITIVE)).show_value(false)).changed() {
-            *p = Playback { mm: Some(v), playing: false, ..*p };
+    let slider = |ui: &mut egui::Ui, p: &mut Playback| {
+        let v = p.mm.unwrap_or(total);
+        let slid =
+            Slider::new(Bind::given(v), 0.0..=total.max(f64::MIN_POSITIVE)).label(tl!("Position in the cut")).id_salt("cutting-playback").show(ui);
+        if let Some(to) = slid.events.value().copied().filter(|to| (to - v).abs() > 1e-9) {
+            *p = Playback { mm: Some(to), playing: false, ..*p };
         }
     };
-    if compact && p.mm.is_none() {
-        ui.horizontal(|ui| {
+    if compact {
+        Row::new().show(ui, |ui, _| {
             buttons(ui, &mut p);
-        });
-    } else if compact {
-        ui.horizontal(|ui| {
-            buttons(ui, &mut p);
-            slider(ui, &mut p, 160.0);
-            playback_label(ui, sim, &p);
+            if p.mm.is_some() {
+                slider(ui, &mut p);
+                playback_label(ui, sim, &p);
+            }
         });
     } else {
-        ui.horizontal(|ui| buttons(ui, &mut p));
-        slider(ui, &mut p, ui.spacing().slider_width);
+        Row::new().wrap(true).show(ui, |ui, _| buttons(ui, &mut p));
+        slider(ui, &mut p);
         playback_label(ui, sim, &p);
     }
     set_playback(&ctx, p);
@@ -265,7 +274,7 @@ pub(crate) fn playback_controls(ui: &mut egui::Ui, sim: &Simulation, compact: bo
 fn playback_label(ui: &mut egui::Ui, sim: &Simulation, p: &Playback) {
     let blade = sim.at_mm(p.mm.unwrap_or(sim.total_mm));
     let path = blade.path.map_or(String::new(), |i| format!(" · {} {}", tl!("path"), i + 1));
-    crate::widgets::dim_label(ui, &format!("{:.0} / {:.0} s{path} (×{SPEEDUP})", blade.done_seconds, sim.total_seconds));
+    Text::new(format!("{:.0} / {:.0} s{path} (×{SPEEDUP})", blade.done_seconds, sim.total_seconds)).shade(Shade::Muted).show(ui);
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

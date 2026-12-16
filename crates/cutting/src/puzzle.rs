@@ -8,7 +8,7 @@
 //! `curvature` off makes a plain grid. A seed picks the strays: the same settings and seed always
 //! make the same puzzle. In document points.
 
-use vectorcraft_geom::{BezPath, PathData, Point, Rect};
+use craft_geom::{BezPath, PathData, Point, Rect};
 
 /// Rows and columns: the range.
 pub const ROWS: (u32, u32) = (2, 50);
@@ -180,7 +180,7 @@ pub fn puzzle(r: Rect, opt: Options) -> Result<PathData, String> {
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_geom::Shape;
+    use craft_geom::Shape;
 
     use super::*;
 

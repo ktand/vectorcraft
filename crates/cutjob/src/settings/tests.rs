@@ -177,9 +177,11 @@ fn an_older_version_number_reads_as_this_one() {
 
 #[test]
 fn op_ids() {
-    for op in Op::ALL {
-        assert_eq!(Op::parse(op.id()), Some(op));
-    }
+    assert_eq!((Op::parse("cut"), Op::parse("none"), Op::parse("perforate")), (Some(Op::Cut), Some(Op::NoCut), Some(Op::Perforate)));
+    // No two share an id, so each id reads back as its own operation.
+    let ids: std::collections::BTreeSet<&str> = Op::ALL.map(Op::id).into_iter().collect();
+    assert_eq!(ids.len(), Op::ALL.len(), "{ids:?}");
+    assert_eq!(Op::parse(""), None);
     assert_eq!(Op::parse("inherit"), None);
     assert_eq!(Operations::default().get(Op::NoCut), None);
     assert_eq!(Operations::default().get(Op::Score).map(|t| t.force), Some(0.1));
@@ -237,8 +239,10 @@ proptest! {
     fn any_json_reads_in_range_and_round_trips(v in json_value()) {
         let s = CuttingSettings::from_value(Some(&v));
         prop_assert!((0.001..=1.0).contains(&s.tolerance_mm));
-        prop_assert!(s.offset_mm.iter().all(|o| o.abs() <= MAX_LENGTH));
-        prop_assert!(s.custom_mat_mm.iter().all(|m| (MIN_MAT..=MAX_LENGTH).contains(m)));
+        let [offset_x, offset_y] = s.offset_mm;
+        prop_assert!(offset_x.abs() <= MAX_LENGTH && offset_y.abs() <= MAX_LENGTH);
+        let [mat_w, mat_h] = s.custom_mat_mm;
+        prop_assert!((MIN_MAT..=MAX_LENGTH).contains(&mat_w) && (MIN_MAT..=MAX_LENGTH).contains(&mat_h));
         for t in [&s.operations.cut, &s.operations.score] {
             prop_assert_eq!(t.problem(), None, "{:?}", t);
         }

@@ -5,14 +5,14 @@
 //! has been done: the settings a set-up step makes are read back from the document, the others
 //! are ticked by their button or by hand.
 
+use craft::ui::contract::Show as _;
+use craft::ui::display::{Divider, Shade, Text};
 use egui::Ui;
 use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
-use crate::theme::Tokens;
-use crate::widgets;
 
-use super::LABEL_W;
+use super::{button, check_named, choice, indented, note, outcome};
 
 pub const ID: &str = "cuttingProjects";
 
@@ -181,38 +181,36 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !super::has_document(app, ui) {
         return;
     }
-    let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
     let mut st: State = crate::panels::pstate(&ctx, "cutting-projects");
     super::intro(ui, tl!("Pick what you're making and follow the steps; a button does what VectorCraft can do for you."));
     let labels: Vec<&str> = PROJECTS.iter().map(|p| p.label).collect();
-    let current = PROJECTS.get(st.project).map_or("", |p| p.label);
-    widgets::label_row(ui, tl!("Project"), LABEL_W - 20.0, |ui| {
-        if let Some(i) = widgets::dropdown(ui, ("cutting", "project"), current, &labels, 210.0) {
-            st.project = i;
-            st.note = None;
-        }
-    });
+    if let Some(i) = choice(ui, tl!("Project"), "project", Some(st.project), &labels) {
+        st.project = i;
+        st.note = None;
+    }
     let Some(project) = PROJECTS.get(st.project) else { return };
-    widgets::dim_label(ui, tl!(project.summary));
-    ui.add_space(4.0);
+    note(ui, tl!(project.summary));
     let settings = app.session.execute("cutting.settings.get", &json!({})).map(|r| r["settings"].clone()).unwrap_or_default();
     let selected = app.session.active().is_some_and(|s| !s.selection.is_empty());
     for (k, step) in project.steps.iter().enumerate() {
-        ui.separator();
+        Divider::horizontal().show(ui);
         let auto = matches!(step.action, Action::Setup(id) if set_up(&settings, id));
-        let mut done = auto || st.ticked.contains(&(st.project, k));
-        ui.horizontal(|ui| {
-            let title = egui::RichText::new(format!("{}. {}", k + 1, tl!(step.title))).strong();
-            if ui.checkbox(&mut done, title).on_hover_text(tl!("Tick a step once it's done")).changed() {
-                st.ticked.retain(|x| *x != (st.project, k));
-                if done {
-                    st.ticked.push((st.project, k));
-                }
+        let done = auto || st.ticked.contains(&(st.project, k));
+        let title = format!("{}. {}", k + 1, tl!(step.title));
+        if check_named(ui, &title, done, true, Some(tl!("Tick a step once it's done"))) {
+            st.ticked.retain(|x| *x != (st.project, k));
+            if !done {
+                st.ticked.push((st.project, k));
             }
-        });
-        ui.indent(("cutting", "project-step", k), |ui| {
-            ui.label(egui::RichText::new(tl!(step.text)).color(if done { t.text_dim } else { t.text }));
+        }
+        indented(ui, true, |ui| {
+            let text = Text::new(tl!(step.text).to_string());
+            if done {
+                text.shade(Shade::Muted).show(ui)
+            } else {
+                text.show(ui)
+            };
             let needs_selection = matches!(step.action, Action::Stickers | Action::Bridges);
             let label = match step.action {
                 Action::None => return,
@@ -222,7 +220,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 Action::Print => tl!("Print…"),
                 Action::Send => tl!("Send to Cutter…"),
             };
-            if ui.add_enabled(!needs_selection || selected, egui::Button::new(label)).clicked() {
+            if button(ui, label, !needs_selection || selected, None) {
                 let outcome = run(app, step.action);
                 if outcome.as_ref().is_ok_and(|_| !matches!(step.action, Action::Send | Action::Print)) && !st.ticked.contains(&(st.project, k)) {
                     st.ticked.push((st.project, k));
@@ -238,12 +236,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         });
     }
-    if let Some((bad, note)) = &st.note {
-        ui.separator();
-        ui.label(egui::RichText::new(note).color(if *bad { t.warning } else { t.text_dim }));
+    if st.note.is_some() {
+        Divider::horizontal().show(ui);
+        outcome(ui, st.note.as_ref());
     }
-    ui.separator();
-    if ui.button(tl!("Start Over")).on_hover_text(tl!("Clear this project's ticks (the document stays as it is)")).clicked() {
+    Divider::horizontal().show(ui);
+    if button(ui, tl!("Start Over"), true, Some(tl!("Clear this project's ticks (the document stays as it is)"))) {
         let at = st.project;
         st.ticked.retain(|(p, _)| *p != at);
         st.note = None;
@@ -286,52 +284,71 @@ fn run(app: &mut VectorcraftApp, action: Action) -> Result<Option<String>, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
-    fn texts(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<String> {
-        let mut texts = vec![];
-        for _ in 0..2 {
-            let raw =
-                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 2000.0))), ..Default::default() };
-            let mut out = ctx.run_ui(raw, |ui| {
-                egui::CentralPanel::default().show(ui, |ui| show(app, ui));
-            });
-            out.textures_delta.clear();
-            texts = out
-                .shapes
-                .iter()
-                .filter_map(|c| match &c.shape {
-                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
-                    _ => None,
-                })
-                .collect();
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::tests::panel_harness::Panel;
+
+    type Show = fn(&mut VectorcraftApp, &mut Ui);
+
+    /// `app` with the panel `which` names drawn over it: a test changes `which` to draw another.
+    fn panel(app: VectorcraftApp, which: &Rc<Cell<Show>>) -> Panel {
+        let which = Rc::clone(which);
+        Panel::showing(app, move |app, ui| (which.get())(app, ui))
+    }
+
+    /// A new app, with a document `size` points wide and high when one is given.
+    fn app(size: Option<(u32, u32)>) -> VectorcraftApp {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        if let Some((w, h)) = size {
+            app.run("file.new", json!({"width": w, "height": h})).unwrap();
         }
-        texts
+        app
+    }
+
+    /// Whether the panel shows `t`: as painted text, or as a control's name or its value.
+    fn has(panel: &Panel, t: &str) -> bool {
+        !panel.painted(t).is_empty() || panel.shows(t) || panel.shows_value(t)
+    }
+
+    /// Runs `id` on the panel's app, then draws the panel again.
+    fn run(panel: &mut Panel, id: &str, p: Value) -> Value {
+        let r = panel.app().run(id, p).unwrap();
+        redraw(panel);
+        r
+    }
+
+    /// Draws the panel again, as after a change it didn't make itself.
+    fn redraw(panel: &mut Panel) {
+        panel.frame();
+        panel.frame();
     }
 
     /// C18.12: each project's steps, numbered; a set-up step ticked once its settings are on the
     /// document; a step needing a selection says so.
     #[test]
     fn a_project_lists_its_steps() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let ctx = egui::Context::default();
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-        let iron = texts(&mut app, &ctx);
+        let which = Rc::new(Cell::new(show as Show));
+        let mut p = panel(app(Some((200, 200))), &which);
+        p.room(egui::vec2(300.0, 2000.0));
+        run(&mut p, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50}));
         for t in ["Iron-On (Heat Transfer Vinyl)", "1. Prepare the design", "2. Set up the cut", "Set Up", "6. Press", "Start Over"] {
-            assert!(iron.iter().any(|x| x == t), "{t}: {iron:?}");
+            assert!(has(&p, t), "{t}: {:?} {:?}", p.texts(), p.values());
         }
-        assert!(!set_up(&app.session.execute("cutting.settings.get", &json!({})).unwrap()["settings"], "ironOn"));
-        app.run("cutting.project.setup", json!({"project": "ironOn"})).unwrap();
-        assert!(set_up(&app.session.execute("cutting.settings.get", &json!({})).unwrap()["settings"], "ironOn"), "read back from the document");
+        let settings = |p: &Panel| p.app().session.execute("cutting.settings.get", &json!({})).unwrap()["settings"].clone();
+        assert!(!set_up(&settings(&p), "ironOn"));
+        run(&mut p, "cutting.project.setup", json!({"project": "ironOn"}));
+        assert!(set_up(&settings(&p), "ironOn"), "read back from the document");
         // The sticker sheet: its button needs the designs selected.
-        crate::panels::set_pstate(&ctx, "cutting-projects", State { project: 2, ..Default::default() });
-        app.run("select.none", json!({})).unwrap();
-        let stickers = texts(&mut app, &ctx);
-        crate::panels::set_pstate(&ctx, "cutting-projects", State::default());
+        crate::panels::set_pstate(p.ctx(), "cutting-projects", State { project: 2, ..Default::default() });
+        run(&mut p, "select.none", json!({}));
         for t in ["Sticker Sheet (Print & Cut)", "2. Make the sticker sheet", "Make Sticker Sheet", "Print…", "Select the designs first."] {
-            assert!(stickers.iter().any(|x| x == t), "{t}: {stickers:?}");
+            assert!(has(&p, t), "{t}: {:?} {:?}", p.texts(), p.values());
         }
+        crate::panels::set_pstate(p.ctx(), "cutting-projects", State::default());
         assert_eq!(PROJECTS.len(), 4);
         assert!(PROJECTS.iter().all(|p| p.steps.iter().any(|s| s.action == Action::Send)), "every project ends at the cutter");
     }

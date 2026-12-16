@@ -3,7 +3,7 @@
 
 use std::f64::consts::{PI, TAU};
 
-use vectorcraft_geom::PathData;
+use craft_geom::PathData;
 
 use super::unfold::{Solid, V3, unfold};
 use super::{Edge, Kind, Net, P, Param, Unit, Values, polygon};
@@ -235,7 +235,7 @@ fn tab_count(circumference: f64) -> usize {
 
 /// A regular `n`-gon of radius `r` round `c`, a tab on every side: its outline, its folds and its
 /// tabs. An end piece for a cylinder or a cone; `n` large enough that it is round in use.
-fn disc(c: P, r: f64, n: usize, tab: f64) -> (Edge, Vec<vectorcraft_geom::SubPath>, Vec<vectorcraft_geom::SubPath>) {
+fn disc(c: P, r: f64, n: usize, tab: f64) -> (Edge, Vec<craft_geom::SubPath>, Vec<craft_geom::SubPath>) {
     let at = |i: usize| {
         let t = TAU * i as f64 / n as f64;
         (c.0 + r * t.cos(), c.1 + r * t.sin())

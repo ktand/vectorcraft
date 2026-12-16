@@ -14,6 +14,7 @@
 //!   of the blade, down, in order. It plays a job through its [`Simulation`], so what it records
 //!   is what the preview plays back, and it is what tests use in place of hardware.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod device;
 mod memory;

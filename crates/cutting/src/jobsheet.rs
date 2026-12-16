@@ -65,9 +65,9 @@ pub fn to_svg(title: &str, s: &CuttingSettings, job: &CutJob, material_of: &dyn 
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Rect, shapes};
     use vectorcraft_cutjob::{Peel, Press, Pressure};
     use vectorcraft_doc::{Appearance, Document, Node};
-    use vectorcraft_geom::{Rect, shapes};
 
     use super::*;
 

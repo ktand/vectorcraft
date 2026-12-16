@@ -63,8 +63,8 @@ pub fn to_svg(job: &CutJob) -> String {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Rect, shapes};
     use vectorcraft_doc::{Appearance, Document, Node};
-    use vectorcraft_geom::{Rect, shapes};
 
     use super::*;
 

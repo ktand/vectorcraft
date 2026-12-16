@@ -12,12 +12,12 @@
 
 use std::collections::BTreeSet;
 
+use craft_geom::{Affine, FillRule, PathData, PathEl};
+use craft_pathops::{Join, offset_path, try_unite_all};
 use vectorcraft_color::Paint;
 use vectorcraft_cutjob::Op;
 use vectorcraft_doc::appearance::FillLayer;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, ForeignAttribute, ImageBlob, ImageObject, LayerColor, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, FillRule, PathData, PathEl};
-use vectorcraft_pathops::{Join, offset_path, try_unite_all};
 
 use crate::ops::{NS, PREFIX, set_own_op};
 use crate::placement::MM_PER_PT;
@@ -212,7 +212,10 @@ fn image_bleed(d: &mut Document, img: &ImageObject, clip: Option<&(PathData, Fil
         None => {
             let bytes = img.pixels.as_ref().map(|p| p.bytes.clone()).or_else(|| d.images.get(&img.key).map(|b| b.bytes.clone()))?;
             let (png, w, h) = padded(&bytes, pad)?;
-            d.images.insert(key.clone(), ImageBlob { mime: "image/png".into(), bytes: std::sync::Arc::new(png), proxy: None });
+            d.images.insert(
+                key.clone(),
+                ImageBlob { mime: "image/png".into(), bytes: std::sync::Arc::new(png), proxy: None, file_font: Default::default() },
+            );
             (w, h)
         }
     };
@@ -305,8 +308,8 @@ pub fn is_stale(d: &Document, radius_mm: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Rect, shapes};
     use vectorcraft_color::Color;
-    use vectorcraft_geom::{Rect, shapes};
 
     use super::*;
 
@@ -349,8 +352,7 @@ mod tests {
         let mut d = Document::new(300.0, 300.0);
         let layer = d.layers[0].id;
         let blue = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 10.0);
-        let line =
-            Node::path(d.alloc_id(), shapes::line(vectorcraft_geom::Point::new(50.0, 100.0), vectorcraft_geom::Point::new(250.0, 100.0)), blue);
+        let line = Node::path(d.alloc_id(), shapes::line(craft_geom::Point::new(50.0, 100.0), craft_geom::Point::new(250.0, 100.0)), blue);
         d.insert(Some(layer), usize::MAX, line).unwrap();
         let id = add(&mut d, 1.0);
         let n = &d.node(id).unwrap().children().unwrap()[0];
@@ -369,7 +371,7 @@ mod tests {
         let id = add(&mut d, 2.0);
         assert!(!is_stale(&d, 2.0));
         assert!(is_stale(&d, 3.0), "another distance");
-        d.node_mut(sq).unwrap().transform(vectorcraft_geom::Affine::translate((10.0, 0.0)), false);
+        d.node_mut(sq).unwrap().transform(craft_geom::Affine::translate((10.0, 0.0)), false);
         assert!(is_stale(&d, 2.0));
         d.remove(id).unwrap();
         let (layer, count) = bleed_layer_node(&mut d, 2.0).unwrap();
@@ -414,7 +416,10 @@ mod tests {
         img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
         let mut png = Vec::new();
         image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
-        d.images.insert("pic".into(), ImageBlob { mime: "image/png".into(), bytes: std::sync::Arc::new(png), proxy: None });
+        d.images.insert(
+            "pic".into(),
+            ImageBlob { mime: "image/png".into(), bytes: std::sync::Arc::new(png), proxy: None, file_font: Default::default() },
+        );
         // 10 px over 100 pt: 10 pt (3.53 mm) a pixel; a 5 mm bleed is 2 pixels.
         let xf = Affine::translate((100.0, 100.0)) * Affine::scale(10.0);
         let obj = ImageObject { key: "pic".into(), width: 10, height: 10, xf, link: None, placement: Default::default(), pixels: None };

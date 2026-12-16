@@ -402,6 +402,7 @@ mod tests {
         // The strips between them are no wider than 40 mm.
         let mut xs: Vec<f64> = lines.iter().map(|l| l.points[0][0]).chain([17.0, 193.0]).collect();
         xs.sort_by(f64::total_cmp);
+        assert!(xs.len() > 2, "lines between the box's sides: {xs:?}");
         assert!(xs.windows(2).all(|p| p[1] - p[0] <= 40.0 + 1e-9), "{xs:?}");
         assert!(out.last().is_some_and(|p| p.closed), "the box last");
     }
@@ -421,7 +422,9 @@ mod tests {
             assert!(((x - 20.0) % 25.0 - 22.5).abs() < 0.6, "in the middle of a gap: {x}");
         }
         let off = CuttingSettings { weed_lines_between: false, ..s };
-        assert!(weeding(&design, MAT, &off).0.iter().all(|l| l.closed), "the box alone");
+        let alone = weeding(&design, MAT, &off).0;
+        assert_eq!(alone.len(), 1, "the box alone: {alone:?}");
+        assert!(alone.iter().all(|l| l.closed), "the box alone");
     }
 
     /// One large shape with no gap: lines come in from both sides and stop short of it; a small

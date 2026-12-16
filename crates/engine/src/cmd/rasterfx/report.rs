@@ -1,12 +1,15 @@
 //! The PDF export warnings for raster effects whose images the 64 million pixel cap rendered below
 //! the document's raster effects resolution, one per object of the document.
 
+use craft_image_codecs::PngCompression;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
-use super::Which;
+use super::{ShadowCache, Which};
 
 pub(super) struct FlattenReport {
     pub which: Which,
+    pub png_compression: PngCompression,
+    pub shadow_cache: Option<ShadowCache>,
     requested_ppi: f64,
     reductions: Vec<Reduction>,
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
@@ -21,12 +24,24 @@ struct Reduction {
 
 impl FlattenReport {
     pub fn new(which: Which, doc: &Document) -> Self {
-        Self { which, requested_ppi: super::effects_scale(doc) * 72.0, reductions: vec![], first_new_id: doc.peek_next_id() }
+        Self {
+            which,
+            png_compression: PngCompression::default(),
+            shadow_cache: None,
+            requested_ppi: super::effects_scale(doc) * 72.0,
+            reductions: vec![],
+            first_new_id: doc.peek_next_id(),
+        }
     }
 
-    /// Note `image` (made for the raster effects of `original`) when the cap lowered its resolution.
+    /// Note `image` (made for the raster effects of `original`) when the cap lowered its resolution:
+    /// an image, or a group of images of one resolution.
     pub fn record(&mut self, original: &Node, image: &Node) {
-        if let NodeKind::Image(image) = &image.kind {
+        if let NodeKind::Group { children, clip: false } = &image.kind {
+            if let Some(first) = children.first() {
+                self.record(original, first);
+            }
+        } else if let NodeKind::Image(image) = &image.kind {
             let [pixel_size, ..] = image.xf.as_coeffs();
             let achieved_ppi = 72.0 / pixel_size;
             if achieved_ppi + 1e-6 < self.requested_ppi {
@@ -66,11 +81,13 @@ impl FlattenReport {
         lowest
             .into_iter()
             .map(|r| {
-                let name = r.name.map(|name| format!(" ({name})")).unwrap_or_default();
-                format!(
-                    "raster effects on object {}{name}: requested {:.1} ppi, achieved {:.1} ppi due to the 64 million pixel cap",
-                    r.id.0, self.requested_ppi, r.achieved_ppi
-                )
+                // The id and the name are one value of the message, so a catalog can match it.
+                let object = match r.name {
+                    Some(name) => format!("{} ({name})", r.id.0),
+                    None => r.id.0.to_string(),
+                };
+                let (requested, achieved) = (self.requested_ppi, r.achieved_ppi);
+                format!("raster effects on object {object}: requested {requested:.1} ppi, achieved {achieved:.1} ppi due to the 64 million pixel cap")
             })
             .collect()
     }
@@ -79,8 +96,8 @@ impl FlattenReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::Affine;
     use vectorcraft_doc::ImageObject;
-    use vectorcraft_geom::Affine;
 
     fn image(ppi: f64) -> Node {
         Node::new(
@@ -126,5 +143,24 @@ mod tests {
         let warnings = report.warnings();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains(&format!("object {}", original.id.0)), "{:?}", warnings);
+    }
+
+    #[test]
+    fn a_warning_names_the_object_by_its_id_and_its_name() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 300.0;
+        let mut named = Node::group(NodeId(7), vec![]);
+        named.name = Some("Logo".into());
+        let unnamed = Node::group(NodeId(8), vec![]);
+        let mut report = FlattenReport::new(Which::All, &doc);
+        report.record(&named, &image(72.0));
+        report.record(&unnamed, &image(150.0));
+        assert_eq!(
+            report.warnings(),
+            [
+                "raster effects on object 7 (Logo): requested 300.0 ppi, achieved 72.0 ppi due to the 64 million pixel cap",
+                "raster effects on object 8: requested 300.0 ppi, achieved 150.0 ppi due to the 64 million pixel cap",
+            ]
+        );
     }
 }

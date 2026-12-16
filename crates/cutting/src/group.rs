@@ -27,9 +27,9 @@ pub fn group_of(d: &Document, id: NodeId, grouping: Grouping) -> String {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Rect, shapes};
     use vectorcraft_color::Color;
     use vectorcraft_doc::{Appearance, LayerColor, Node};
-    use vectorcraft_geom::{Rect, shapes};
 
     use super::*;
 

@@ -10,14 +10,14 @@
 //! cut, the group listing and nesting (on one sheet and onto more). Nesting's packer gets shapes of
 //! any coordinates on its own, and what it places keeps the gap.
 //!
-//! `FUZZ_COUNT=1 cargo test -p vectorcraft-cutting --test fuzz -- --nocapture` prints each case's
-//! outcome, to check how many cases reach a job (about a fifth make one with paths; most of the
-//! rest are documents with a huge coordinate, refused as off the mat).
+//! About a fifth of the cases make a job with paths; most of the rest are documents with a huge
+//! coordinate, refused as off the mat.
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, PathData};
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::{Color, Paint};
@@ -25,7 +25,6 @@ use vectorcraft_cutjob::{DOCUMENT_KEY, Simulation};
 use vectorcraft_cutting::build_job;
 use vectorcraft_cutting::ops::{NAME, NS, PREFIX};
 use vectorcraft_doc::{Appearance, Document, ForeignAttribute, Node, NodeId, NodeKind, Symbol};
-use vectorcraft_geom::{Affine, BezPath, PathData};
 
 /// A coordinate, mostly on a mat-sized page, sometimes anything at all.
 fn coord() -> impl Strategy<Value = f64> {
@@ -353,9 +352,6 @@ proptest! {
         }
         match build_job(&d) {
             Ok(job) => {
-                if std::env::var_os("FUZZ_COUNT").is_some() {
-                    eprintln!("ok {}", job.paths.len());
-                }
                 prop_assert_eq!(job.validate(), Ok(()));
                 let sim = Simulation::new(&job);
                 prop_assert!(sim.total_mm.is_finite() && sim.total_seconds.is_finite());
@@ -375,9 +371,6 @@ proptest! {
                 }
             }
             Err(e) => {
-                if std::env::var_os("FUZZ_COUNT").is_some() {
-                    eprintln!("err {e}");
-                }
                 prop_assert!(!e.to_string().is_empty());
             }
         }
@@ -467,5 +460,6 @@ proptest! {
 #[test]
 fn settings_of_one_key_make_a_job() {
     let d = document(&[], &json!({"clipToMat": true}));
-    assert!(build_job(&d).is_ok());
+    let job = build_job(&d).unwrap();
+    assert_eq!((job.paths.len(), job.validate()), (0, Ok(())), "an empty document: a job with nothing to cut");
 }

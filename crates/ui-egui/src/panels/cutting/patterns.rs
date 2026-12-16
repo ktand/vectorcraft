@@ -3,15 +3,15 @@
 //! patterns C14.5); the Rhinestones panel, a rhinestone template (C13.4, stone sizes and a radial
 //! fill C14.5); and the Puzzle panel (C13.5).
 
+use craft::ui::contract::ShowContainer as _;
+use craft::ui::form::Field;
 use egui::Ui;
 use serde_json::json;
 use vectorcraft_cutting::hatch::Pattern;
 use vectorcraft_cutting::stones::Fill;
 
-use super::{LABEL_W, mm_field};
+use super::{Num, button, choice, mm_row, number_row, outcome, pick};
 use crate::VectorcraftApp;
-use crate::theme::Tokens;
-use crate::widgets;
 
 /// The Sketch Fill panel: the id is the one Patterns had, so a saved workspace still opens it.
 pub const ID: &str = "cuttingPatterns";
@@ -39,43 +39,32 @@ impl Default for SketchChoice {
 /// Sketch fill for the selected art (C13.3): lines across it for a pen, rings or a spiral, how far
 /// apart, and for lines at what angle, crossed or not (`cutting.sketchFill`, one undo step).
 fn sketch_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
     let mut c: SketchChoice = crate::panels::pstate(&ctx, "cutting-sketch");
     super::intro(ui, tl!("Fills the selected shapes with lines for a pen to draw, since a pen draws lines, not areas."));
     let patterns = [Pattern::Lines, Pattern::Concentric, Pattern::Spiral];
     let labels = ["Lines", "Concentric", "Spiral"];
     let shown = patterns.iter().position(|p| *p == c.pattern).unwrap_or(0);
-    widgets::label_row(ui, tl!("Pattern"), LABEL_W, |ui| {
-        if let Some(i) = widgets::dropdown(ui, ("cutting", "sketch-pattern"), labels[shown], &labels, 120.0) {
-            c.pattern = patterns.get(i).copied().unwrap_or_default();
-        }
-    });
+    if let Some(i) = choice(ui, tl!("Pattern"), "sketch-pattern", Some(shown), &labels) {
+        c.pattern = patterns.get(i).copied().unwrap_or_default();
+    }
     let (lo, hi) = vectorcraft_cutting::hatch::SPACING_MM;
-    widgets::label_row(ui, tl!("Spacing"), LABEL_W, |ui| {
-        if let Some(v) = mm_field(ui, "sketch-spacing", c.spacing_mm, lo) {
-            c.spacing_mm = v.clamp(lo, hi);
-        }
-    });
+    if let Some(v) = mm_row(ui, tl!("Spacing"), "sketch-spacing", c.spacing_mm, lo) {
+        c.spacing_mm = v.clamp(lo, hi);
+    }
     // The angle and crossing are the straight lines' alone.
     if c.pattern == Pattern::Lines {
-        widgets::label_row(ui, tl!("Angle"), LABEL_W, |ui| {
-            if let Some(v) = widgets::spin_plain(ui, ("cutting", "sketch-angle"), c.angle_deg, "°", 0, 80.0, 15.0, -180.0, &[]) {
-                c.angle_deg = v.clamp(-180.0, 180.0);
-            }
-        });
+        let num = Num::whole(-180.0..=180.0).step(15.0).unit("°");
+        if let Some(v) = number_row(ui, tl!("Angle"), "sketch-angle", c.angle_deg, &num) {
+            c.angle_deg = v.clamp(-180.0, 180.0);
+        }
         if super::check_hint(ui, "Cross-Hatch", c.cross, "A second set of lines across the first.") {
             c.cross = !c.cross;
         }
     }
     let selected = app.session.active().is_some_and(|st| !st.selection.is_empty());
-    if ui
-        .add_enabled(selected, egui::Button::new(tl!("Add Sketch Fill")))
-        .on_hover_text(tl!(
-            "Lines across the selected shapes for a pen to draw. Choose the Pen as the tool in Send to Cutter's Tool Settings to draw them."
-        ))
-        .clicked()
-    {
+    let hint = tl!("Lines across the selected shapes for a pen to draw. Choose the Pen as the tool in Send to Cutter's Tool Settings to draw them.");
+    if button(ui, tl!("Add Sketch Fill"), selected, Some(hint)) {
         let p = json!({ "pattern": c.pattern.id(), "spacingMm": c.spacing_mm, "angleDeg": c.angle_deg, "cross": c.cross });
         c.note = Some(match app.run("cutting.sketchFill", p) {
             Ok(r) => (false, format!("{} {}", r["lines"], tl!("lines added"))),
@@ -83,9 +72,7 @@ fn sketch_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
     }
     super::select_hint(ui, selected, "Select the shapes to fill first.");
-    if let Some((bad, note)) = &c.note {
-        ui.label(egui::RichText::new(note).color(if *bad { t.warning } else { t.text_dim }));
-    }
+    outcome(ui, c.note.as_ref());
     crate::panels::set_pstate(&ctx, "cutting-sketch", c);
 }
 
@@ -111,7 +98,6 @@ impl Default for StoneChoice {
 /// the art hidden and set to No Cut).
 fn stone_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     use vectorcraft_cutting::stones::{GAP_MM, HOLE_ALLOWANCE_MM, HOLE_MM, STONES};
-    let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
     let mut c: StoneChoice = crate::panels::pstate(&ctx, "cutting-stones");
     super::intro(ui, tl!("A template sheet with a hole for each rhinestone, along the selected shapes."));
@@ -120,37 +106,26 @@ fn stone_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     sizes.push(tl!("Custom").to_string());
     let names: Vec<&str> = sizes.iter().map(String::as_str).collect();
     let shown = STONES.iter().position(|(_, mm)| (mm + HOLE_ALLOWANCE_MM - c.hole_mm).abs() < 1e-6).unwrap_or(STONES.len());
-    widgets::label_row(ui, tl!("Stone"), LABEL_W, |ui| {
-        if let Some(i) = widgets::dropdown_names(ui, ("cutting", "stone-size"), names.get(shown).copied().unwrap_or_default(), &names, 140.0)
-            && let Some((_, mm)) = STONES.get(i)
-        {
-            c.hole_mm = mm + HOLE_ALLOWANCE_MM;
-        }
-    });
-    widgets::label_row(ui, tl!("Hole"), LABEL_W, |ui| {
-        if let Some(v) = mm_field(ui, "stone-hole", c.hole_mm, HOLE_MM.0) {
-            c.hole_mm = v.clamp(HOLE_MM.0, HOLE_MM.1);
-        }
-    });
-    widgets::label_row(ui, tl!("Gap"), LABEL_W, |ui| {
-        if let Some(v) = mm_field(ui, "stone-gap", c.gap_mm, GAP_MM.0) {
-            c.gap_mm = v.clamp(GAP_MM.0, GAP_MM.1);
-        }
-    });
+    let mut picked = None;
+    Field::new(tl!("Stone")).show(ui, |ui, _| picked = pick(ui, tl!("Stone"), "stone-size", Some(shown), &names));
+    if let Some((_, mm)) = picked.and_then(|i| STONES.get(i)) {
+        c.hole_mm = mm + HOLE_ALLOWANCE_MM;
+    }
+    if let Some(v) = mm_row(ui, tl!("Hole"), "stone-hole", c.hole_mm, HOLE_MM.0) {
+        c.hole_mm = v.clamp(HOLE_MM.0, HOLE_MM.1);
+    }
+    if let Some(v) = mm_row(ui, tl!("Gap"), "stone-gap", c.gap_mm, GAP_MM.0) {
+        c.gap_mm = v.clamp(GAP_MM.0, GAP_MM.1);
+    }
     let fills = [Fill::None, Fill::Grid, Fill::Radial];
     let fill_labels = ["Outline Only", "Grid", "Radial"];
     let shown = fills.iter().position(|f| *f == c.fill).unwrap_or(0);
-    widgets::label_row(ui, tl!("Fill Inside"), LABEL_W, |ui| {
-        if let Some(i) = widgets::dropdown(ui, ("cutting", "stone-fill"), fill_labels[shown], &fill_labels, 120.0) {
-            c.fill = fills.get(i).copied().unwrap_or_default();
-        }
-    });
+    if let Some(i) = choice(ui, tl!("Fill Inside"), "stone-fill", Some(shown), &fill_labels) {
+        c.fill = fills.get(i).copied().unwrap_or_default();
+    }
     let selected = app.session.active().is_some_and(|st| !st.selection.is_empty());
-    if ui
-        .add_enabled(selected, egui::Button::new(tl!("Add Template")))
-        .on_hover_text(tl!("Holes for rhinestones round the selected shapes, a little larger than the stones. The art is hidden and set to No Cut."))
-        .clicked()
-    {
+    let hint = tl!("Holes for rhinestones round the selected shapes, a little larger than the stones. The art is hidden and set to No Cut.");
+    if button(ui, tl!("Add Template"), selected, Some(hint)) {
         let fill = match c.fill {
             Fill::None => "none",
             Fill::Grid => "grid",
@@ -162,9 +137,7 @@ fn stone_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
     }
     super::select_hint(ui, selected, "Select the shapes first.");
-    if let Some((bad, note)) = &c.note {
-        ui.label(egui::RichText::new(note).color(if *bad { t.warning } else { t.text_dim }));
-    }
+    outcome(ui, c.note.as_ref());
     crate::panels::set_pstate(&ctx, "cutting-stones", c);
 }
 
@@ -189,12 +162,10 @@ impl Default for PuzzleChoice {
 }
 
 /// A whole-number field in the Puzzle section, `lo` to `hi`.
-fn count_row(ui: &mut Ui, label: &str, id: &'static str, v: &mut f64, suffix: &str, (lo, hi): (f64, f64)) {
-    widgets::label_row(ui, label, LABEL_W, |ui| {
-        if let Some(n) = widgets::spin_plain(ui, ("cutting", id), *v, suffix, 0, 60.0, 1.0, lo, &[]) {
-            *v = n.round().clamp(lo, hi);
-        }
-    });
+fn count_row(ui: &mut Ui, label: &str, id: &'static str, v: &mut f64, unit: &'static str, (lo, hi): (f64, f64)) {
+    if let Some(n) = number_row(ui, label, id, *v, &Num::whole(lo..=hi).unit(unit)) {
+        *v = n.round().clamp(lo, hi);
+    }
 }
 
 /// Whether the selection is one puzzle, which Randomize makes again in place.
@@ -214,7 +185,6 @@ fn puzzle_selected(app: &VectorcraftApp) -> bool {
 /// the knobs' curve, the sides' ripple and the grid's wobble; Randomize makes the selected puzzle
 /// again with another seed (`cutting.puzzle`, one undo step).
 fn puzzle_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
     let mut c: PuzzleChoice = crate::panels::pstate(&ctx, "cutting-puzzle");
     super::intro(ui, tl!("Jigsaw cut lines over the selected art, or the whole artboard when nothing is selected. The art stays, to be printed."));
@@ -226,9 +196,9 @@ fn puzzle_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         c.curvature = !c.curvature;
     }
     if c.curvature {
-        count_row(ui, tl!("Curve"), "puzzle-curve", &mut c.curve, " %", (0.0, 100.0));
-        count_row(ui, tl!("Ripple"), "puzzle-ripple", &mut c.ripple, " %", (0.0, 100.0));
-        count_row(ui, tl!("Wobble"), "puzzle-wobble", &mut c.wobble, " %", (0.0, 100.0));
+        count_row(ui, tl!("Curve"), "puzzle-curve", &mut c.curve, "%", (0.0, 100.0));
+        count_row(ui, tl!("Ripple"), "puzzle-ripple", &mut c.ripple, "%", (0.0, 100.0));
+        count_row(ui, tl!("Wobble"), "puzzle-wobble", &mut c.wobble, "%", (0.0, 100.0));
     }
     let one = puzzle_selected(app);
     let selected = app.session.active().is_some_and(|st| !st.selection.is_empty());
@@ -249,18 +219,16 @@ fn puzzle_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     } else {
         tl!("Add Puzzle over Artboard")
     };
-    if ui.button(label).on_hover_text(tl!("A jigsaw's cut lines on top of the art, which stays as it is to be printed.")).clicked() {
+    if button(ui, label, true, Some(tl!("A jigsaw's cut lines on top of the art, which stays as it is to be printed."))) {
         run(app, &mut c);
     }
     // Only with a puzzle selected: a greyed button that rarely applies is noise.
-    if one && ui.button(tl!("Randomize Selected Puzzle")).on_hover_text(tl!("The same puzzle with another layout of knobs and wobble.")).clicked() {
+    if one && button(ui, tl!("Randomize Selected Puzzle"), true, Some(tl!("The same puzzle with another layout of knobs and wobble."))) {
         // Another seed, the next in a fixed sequence: deterministic, never the same twice running.
         c.seed = c.seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) % 1_000_000;
         run(app, &mut c);
     }
-    if let Some((bad, note)) = &c.note {
-        ui.label(egui::RichText::new(note).color(if *bad { t.warning } else { t.text_dim }));
-    }
+    outcome(ui, c.note.as_ref());
     crate::panels::set_pstate(&ctx, "cutting-puzzle", c);
 }
 
@@ -287,71 +255,93 @@ pub fn show_puzzle(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
-    fn panel_texts(app: &mut VectorcraftApp, ctx: &egui::Context, show: fn(&mut VectorcraftApp, &mut Ui)) -> Vec<String> {
-        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 1600.0))), ..Default::default() };
-        let mut out = ctx.run_ui(raw, |ui| show(app, ui));
-        out.textures_delta.clear();
-        out.shapes
-            .iter()
-            .filter_map(|c| match &c.shape {
-                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
-                _ => None,
-            })
-            .collect()
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::tests::panel_harness::Panel;
+
+    type Show = fn(&mut VectorcraftApp, &mut Ui);
+
+    /// `app` with the panel `which` names drawn over it: a test changes `which` to draw another.
+    fn panel(app: VectorcraftApp, which: &Rc<Cell<Show>>) -> Panel {
+        let which = Rc::clone(which);
+        Panel::showing(app, move |app, ui| (which.get())(app, ui))
+    }
+
+    /// A new app, with a document `size` points wide and high when one is given.
+    fn app(size: Option<(u32, u32)>) -> VectorcraftApp {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        if let Some((w, h)) = size {
+            app.run("file.new", json!({"width": w, "height": h})).unwrap();
+        }
+        app
+    }
+
+    /// Whether the panel shows `t`: as painted text, or as a control's name or its value.
+    fn has(panel: &Panel, t: &str) -> bool {
+        !panel.painted(t).is_empty() || panel.shows(t) || panel.shows_value(t)
+    }
+
+    /// Runs `id` on the panel's app, then draws the panel again.
+    fn run(panel: &mut Panel, id: &str, p: Value) -> Value {
+        let r = panel.app().run(id, p).unwrap();
+        redraw(panel);
+        r
+    }
+
+    /// Draws the panel again, as after a change it didn't make itself.
+    fn redraw(panel: &mut Panel) {
+        panel.frame();
+        panel.frame();
     }
 
     /// C13.3: the Sketch Fill section; its button adds lines to the selection.
     #[test]
     fn the_panel_adds_a_sketch_fill() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let ctx = egui::Context::default();
-        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-        let texts = panel_texts(&mut app, &ctx, show);
-        assert!(texts.iter().any(|t| t == "Add Sketch Fill") && texts.iter().any(|t| t == "Cross-Hatch"), "{texts:?}");
+        let which = Rc::new(Cell::new(show as Show));
+        let mut p = panel(app(Some((300, 300))), &which);
+        assert!(has(&p, "Add Sketch Fill") && has(&p, "Cross-Hatch"), "{:?}", p.texts());
         // C14.5: the pattern; rings have no angle.
-        assert!(texts.iter().any(|t| t == "Lines"), "{texts:?}");
-        let mut c: SketchChoice = crate::panels::pstate(&ctx, "cutting-sketch");
+        assert!(has(&p, "Lines"), "{:?} {:?}", p.texts(), p.values());
+        let mut c: SketchChoice = crate::panels::pstate(p.ctx(), "cutting-sketch");
         c.pattern = Pattern::Concentric;
-        crate::panels::set_pstate(&ctx, "cutting-sketch", c);
-        let texts = panel_texts(&mut app, &ctx, show);
-        assert!(texts.iter().any(|t| t == "Concentric") && !texts.iter().any(|t| t == "Cross-Hatch"), "{texts:?}");
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 100})).unwrap();
-        assert!(app.run("cutting.sketchFill", json!({})).unwrap()["lines"].as_u64().unwrap() > 5);
+        crate::panels::set_pstate(p.ctx(), "cutting-sketch", c);
+        redraw(&mut p);
+        assert!(has(&p, "Concentric") && !has(&p, "Cross-Hatch"), "{:?} {:?}", p.texts(), p.values());
+        run(&mut p, "shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 100}));
+        assert!(run(&mut p, "cutting.sketchFill", json!({}))["lines"].as_u64().unwrap() > 5);
     }
 
     /// C13.4: the Rhinestones section; its command makes holes round the selection.
     #[test]
     fn the_panel_adds_a_rhinestone_template() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let ctx = egui::Context::default();
-        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-        let texts = panel_texts(&mut app, &ctx, show_rhinestones);
-        assert!(texts.iter().any(|t| t == "Add Template") && texts.iter().any(|t| t == "Fill Inside"), "{texts:?}");
+        let which = Rc::new(Cell::new(show_rhinestones as Show));
+        let mut p = panel(app(Some((300, 300))), &which);
+        assert!(has(&p, "Add Template") && has(&p, "Fill Inside"), "{:?}", p.texts());
         // C14.5: the stone's size, the hole a little larger.
-        assert!(texts.iter().any(|t| t == "SS10 (2.8 mm)") && texts.iter().any(|t| t == "Outline Only"), "{texts:?}");
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 100})).unwrap();
-        assert!(app.run("cutting.rhinestones", json!({})).unwrap()["stones"].as_u64().unwrap() > 20);
+        assert!(has(&p, "SS10 (2.8 mm)") && has(&p, "Outline Only"), "{:?} {:?}", p.texts(), p.values());
+        run(&mut p, "shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 100}));
+        assert!(run(&mut p, "cutting.rhinestones", json!({}))["stones"].as_u64().unwrap() > 20);
     }
 
     /// C13.5: the Puzzle section; with nothing selected it goes over the artboard, and with the
     /// puzzle selected it is made again in place.
     #[test]
     fn the_panel_adds_a_puzzle() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let ctx = egui::Context::default();
-        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-        let texts = panel_texts(&mut app, &ctx, show_puzzle);
+        let which = Rc::new(Cell::new(show_puzzle as Show));
+        let mut p = panel(app(Some((300, 300))), &which);
         for label in ["Add Puzzle over Artboard", "Curvature", "Curve", "Ripple", "Wobble"] {
-            assert!(texts.iter().any(|t| t == label), "{label}: {texts:?}");
+            assert!(has(&p, label), "{label}: {:?} {:?}", p.texts(), p.values());
         }
         // C18.18: Randomize only once a puzzle is selected.
-        assert!(!texts.iter().any(|t| t == "Randomize Selected Puzzle"), "{texts:?}");
-        let r = app.run("cutting.puzzle", json!({})).unwrap();
+        assert!(!has(&p, "Randomize Selected Puzzle"), "{:?}", p.texts());
+        let r = run(&mut p, "cutting.puzzle", json!({}));
         assert_eq!(r["pieces"], json!(16));
-        app.run("select.set", json!({"ids": [r["id"]]})).unwrap();
-        assert!(super::puzzle_selected(&app));
-        assert!(panel_texts(&mut app, &ctx, show_puzzle).iter().any(|t| t == "Apply to Selected Puzzle"));
+        run(&mut p, "select.set", json!({"ids": [r["id"]]}));
+        assert!(super::puzzle_selected(&p.app()));
+        assert!(has(&p, "Apply to Selected Puzzle"), "{:?}", p.texts());
     }
 }

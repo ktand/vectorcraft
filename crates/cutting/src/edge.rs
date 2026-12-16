@@ -11,9 +11,9 @@
 //! layer's, else the path. A value this version doesn't read counts as none and is kept until the
 //! edge is set.
 
+use craft_geom::{FillRule, PathData};
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::{Document, ForeignAttribute, Node, NodeId};
-use vectorcraft_geom::{FillRule, PathData};
 
 use crate::ops::{NS, PREFIX};
 
@@ -121,14 +121,14 @@ pub fn painted_edge(n: &Node, path: &PathData, rule: FillRule, with_fill: bool) 
     if with_fill && filled {
         inputs.push((path, rule));
     }
-    vectorcraft_pathops::try_unite_all(&inputs).ok().filter(|p| !p.is_empty())
+    craft_pathops::try_unite_all(&inputs).ok().filter(|p| !p.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Rect, shapes};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, NodeKind};
-    use vectorcraft_geom::{Rect, shapes};
 
     use super::*;
 

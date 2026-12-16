@@ -3,10 +3,10 @@
 //! 96 px/in user units included); a unitless one opens at 1 px = 1 pt, 72 per inch, so a drawing
 //! made at 96 px/in opens a third larger than its author meant (ARCHITECTURE.md › R1).
 
+use craft_geom::Rect;
 use serde_json::json;
 use vectorcraft_doc::{Document, Unit};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Rect;
 
 /// Millimetres per point.
 const MM: f64 = 25.4 / 72.0;

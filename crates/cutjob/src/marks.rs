@@ -169,6 +169,7 @@ mod tests {
         assert_eq!(m.no_go()[0], RectMm { x0: 0.0, y0: 0.0, x1: 215.9, y1: 10.0 }, "the band along the top, to the marks' line");
         assert_eq!(m.no_go()[1], RectMm { x0: 0.0, y0: 10.0, x1: 32.0, y1: 32.0 }, "the square mark's corner, below it");
         let z = m.no_go();
+        assert!(z.len() >= 4, "a band and the three marks' corners: {z:?}");
         let overlap = |a: &RectMm, b: &RectMm| a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
         assert!(z.iter().enumerate().all(|(i, a)| z.iter().skip(i + 1).all(|b| !overlap(a, b))), "no two overlap: {z:?}");
         let bl = m.no_go()[3];

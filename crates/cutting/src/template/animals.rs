@@ -36,7 +36,7 @@
 
 use std::f64::consts::TAU;
 
-use vectorcraft_geom::{PathData, SubPath};
+use craft_geom::{PathData, SubPath};
 
 use super::{Art, Edge, Kind, Net, P, Param, THICKNESS, Unit, Values, polygon};
 
@@ -151,7 +151,7 @@ fn build(v: &Values, spec: &Spec) -> Result<Net, String> {
     o.to((x1, y4)).to((x1, y2)).to((x1, ybf));
     o.to((xr + c, ybf)).to((xr, ybf - c)).to((xr, y2)).to((x0, y2)).to((x0, y1)).to((xr, y1));
     o.to((xr, ytf + c)).to((xr + c, ytf)).to((x1, ytf)).to((x1, y1));
-    let line = |a: P, b: P| SubPath::polyline(&[vectorcraft_geom::Point::new(a.0, a.1), vectorcraft_geom::Point::new(b.0, b.1)], false);
+    let line = |a: P, b: P| SubPath::polyline(&[craft_geom::Point::new(a.0, a.1), craft_geom::Point::new(b.0, b.1)], false);
     let folds = vec![
         line((x1, y1), (x2, y1)),
         line((x1, y2), (x2, y2)),

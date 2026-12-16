@@ -11,8 +11,8 @@
 //!
 //! In mm from the sheet's top-left corner, across and down.
 
+use craft_geom::{BezPath, Point, Shape};
 use vectorcraft_cutjob::Op;
-use vectorcraft_geom::{BezPath, Point, Shape};
 
 /// The sheet's width and height, mm.
 pub const SIZE_MM: [f64; 2] = [112.0, 112.0];
@@ -51,7 +51,7 @@ fn square(x: f64, y: f64, side: f64) -> BezPath {
 }
 
 fn circle(c: [f64; 2], diameter: f64) -> BezPath {
-    vectorcraft_geom::kurbo::Circle::new(Point::new(c[0], c[1]), diameter / 2.0).to_path(1e-4)
+    craft_geom::kurbo::Circle::new(Point::new(c[0], c[1]), diameter / 2.0).to_path(1e-4)
 }
 
 /// The sheet's parts; with `print_and_cut`, the registration crosses and their rings too.
@@ -88,8 +88,8 @@ pub fn sheet(print_and_cut: bool) -> Vec<Part> {
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_geom::ParamCurve;
-    use vectorcraft_geom::kurbo::{ParamCurveArclen, Rect};
+    use craft_geom::ParamCurve;
+    use craft_geom::kurbo::{ParamCurveArclen, Rect};
 
     use super::*;
 

@@ -1,10 +1,10 @@
-//! The material picker (C18.17): the Material fields open a menu with a filter at the top and the
+//! The material picker (C18.17): the Material fields open a list with a filter at the top and the
 //! materials under their groups (Vinyl, Paper, Card & Board…, the built-in ones last as Starting
 //! Points), so a long imported list stays easy to find things in.
 
+use craft::ui::contract::{Bind, Entry as Row, Props as _, Show as _};
+use craft::ui::pickers::Select;
 use serde_json::Value;
-
-use crate::widgets;
 
 /// A material as the picker lists it.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,60 +74,44 @@ pub(crate) fn grouped<'a>(entries: &'a [Entry], query: &str) -> Vec<(&'a str, Ve
     out
 }
 
-/// The menu's tallest list, points.
-const MENU_H: f32 = 340.0;
-/// The menu's narrowest, points: imported names are long.
-const MENU_W: f32 = 240.0;
+/// The value of the choice listed before the materials: no material's name is empty.
+const FIRST: &str = "";
 
-/// A Material field showing `shown`, `width` wide, whose menu filters and groups `entries`;
-/// `first` (such as "Document's setup") is listed before them while nothing is typed.
-pub(crate) fn picker(ui: &mut egui::Ui, id: impl std::hash::Hash, shown: &str, first: Option<&str>, entries: &[Entry], width: f32) -> Option<Picked> {
-    let t = crate::theme::Tokens::get(ui.ctx());
-    widgets::combo_menu(ui, id, shown, width, |menu| {
-        menu.height(MENU_H).show_ui_with_header(
-            |ui| {
-                ui.set_min_width(MENU_W);
-                let field = ui.scope_id().with("filter");
-                if ui.memory(|m| m.focused().is_none()) {
-                    ui.memory_mut(|m| m.request_focus(field.with("edit")));
-                }
-                widgets::search_field(ui, field, tl!("Filter materials"))
-            },
-            |ui, query| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                let mut picked = None;
-                if let Some(first) = first.filter(|_| query.trim().is_empty()) {
-                    if ui.add(egui::Button::selectable(shown == first, first)).clicked() {
-                        picked = Some(Picked::First);
-                    }
-                    ui.separator();
-                }
-                let groups = grouped(entries, &query);
-                if groups.is_empty() {
-                    widgets::dim_label(ui, tl!("No material matches."));
-                }
-                for (group, list) in groups {
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new(group_label(group)).size(11.0).strong().color(t.text_dim));
-                    for e in list {
-                        ui.horizontal(|ui| {
-                            ui.add_space(8.0);
-                            let row = ui.add(egui::Button::selectable(e.name == shown, e.name.as_str()));
-                            let row = if e.builtin { row.on_hover_text(tl!("A starting point: make a test cut first.")) } else { row };
-                            if row.clicked() {
-                                picked = Some(Picked::Material(e.name.clone()));
-                            }
-                        });
-                    }
-                }
-                if picked.is_some() {
-                    ui.close();
-                }
-                picked
-            },
-        )
-    })
-    .flatten()
+/// The rows of the picker's list: `first` (such as "Document's setup"), then the materials under
+/// their groups' headings ([`grouped`]), a built-in one saying it is a starting point.
+fn rows(first: Option<&str>, entries: &[Entry]) -> Vec<Row<String>> {
+    let mut rows = Vec::new();
+    if let Some(first) = first {
+        rows.push(Row::new(FIRST.to_string(), first.to_string()));
+    }
+    for (group, list) in grouped(entries, "") {
+        rows.push(Row::heading(group_label(group).to_string()));
+        for e in list {
+            let row = Row::new(e.name.clone(), e.name.clone());
+            rows.push(if e.builtin { row.description(tl!("A starting point: make a test cut first.")) } else { row });
+        }
+    }
+    rows
+}
+
+/// A Material field named `label` showing `shown`, whose list filters and groups `entries`;
+/// `first` (such as "Document's setup") is listed before them. `shown` that is none of them (a
+/// setup made by hand, no material) is the field's text all the same.
+pub(crate) fn picker(ui: &mut egui::Ui, label: &str, key: impl super::Key, shown: &str, first: Option<&str>, entries: &[Entry]) -> Option<Picked> {
+    let rows = rows(first, entries);
+    let current = if first == Some(shown) { FIRST.to_string() } else { shown.to_string() };
+    let picked = Select::new(label.to_string(), Bind::given(current.clone()), &rows)
+        .id_salt(("cutting-material", key))
+        .searchable()
+        .search_label(tl!("Filter materials"))
+        .no_matches(tl!("No material matches."))
+        .unlisted_label(shown.to_string())
+        .show(ui)
+        .events
+        .committed()
+        .cloned()
+        .filter(|name| *name != current)?;
+    Some(if picked == FIRST { Picked::First } else { Picked::Material(picked) })
 }
 
 #[cfg(test)]

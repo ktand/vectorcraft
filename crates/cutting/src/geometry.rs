@@ -16,12 +16,12 @@
 
 use std::collections::HashSet;
 
+use craft_geom::{BezPath, FillRule, PathData, PathEl};
 use vectorcraft_color::Paint;
 use vectorcraft_cutjob::{JobWarning, OpKind, SourceRef};
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::{Document, MAX_DEPTH, Node, NodeKind, SymbolBoxes};
 use vectorcraft_effects::preview::drawn_art;
-use vectorcraft_geom::{BezPath, FillRule, PathData, PathEl};
 
 use crate::edge::Edge;
 use crate::select::Item;

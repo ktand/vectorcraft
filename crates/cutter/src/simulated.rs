@@ -197,8 +197,14 @@ mod tests {
         assert_eq!(ask(t.as_mut()), b"R");
         t.write(b"job").unwrap();
         assert_eq!(ask(t.as_mut()), b"M");
-        std::thread::sleep(Duration::from_millis(120));
-        assert_eq!(ask(t.as_mut()), b"R");
+        // Asked until it is ready again: it is, once it has worked the write through.
+        let mut asked = 0;
+        while ask(t.as_mut()) != b"R" {
+            asked += 1;
+            assert!(asked < 2000, "still moving");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ask(t.as_mut()), b"R", "and it stays ready");
         assert_eq!(m.sent.bytes(), b"job", "the queries aren't kept as work");
         let mut buf = [0u8; 8];
         assert_eq!(t.read(&mut buf, 0).unwrap(), 0, "nothing to say unasked");
@@ -212,8 +218,14 @@ mod tests {
         t.write(b"FIND").unwrap();
         let mut buf = [0u8; 8];
         assert_eq!(t.read(&mut buf, 0).unwrap(), 0, "still busy");
-        std::thread::sleep(Duration::from_millis(120));
-        let n = t.read(&mut buf, 0).unwrap();
+        // Read until it says something: the answer, once it has worked the write through.
+        let (mut n, mut reads) = (0, 0);
+        while n == 0 {
+            reads += 1;
+            assert!(reads < 2000, "no answer");
+            std::thread::sleep(Duration::from_millis(5));
+            n = t.read(&mut buf, 0).unwrap();
+        }
         assert_eq!(&buf[..n], b"FOUND");
         assert_eq!(t.read(&mut buf, 0).unwrap(), 0, "once");
     }

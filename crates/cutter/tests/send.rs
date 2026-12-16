@@ -120,12 +120,8 @@ fn a_spawned_send_reports_its_outcome() {
     let t = MemoryTransport::answering(b"R");
     let seen = t.clone();
     let running = spawn(Box::new(t), Arc::new(TestDriver), job(&["a", "b", "c"]), QUICK).unwrap();
-    for _ in 0..500 {
-        if running.finished() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    until(&running, |p| p.outcome.is_some());
+    assert!(running.finished());
     assert_eq!(running.progress().outcome, Some(Ok(())));
     assert_eq!(seen.written(), b"?abc");
 }
@@ -162,13 +158,12 @@ fn paused_job() -> Encoded {
 }
 
 fn until(running: &vectorcraft_cutter::send::Running, done: impl Fn(&Progress) -> bool) {
-    for _ in 0..500 {
-        if done(&running.progress()) {
-            return;
-        }
+    let mut looked = 0;
+    while !done(&running.progress()) {
+        looked += 1;
+        assert!(looked < 500, "not reached: {:?}", running.progress());
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    panic!("not reached: {:?}", running.progress());
 }
 
 /// C5.3: the send stops before the next group and goes on when told.

@@ -1,17 +1,18 @@
 //! The SVG writer.
 
+use craft_svg::tree::usvg;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use craft_geom::shapes::KAPPA;
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath};
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
-    AppearanceItem, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, SVG_EVENTS, StrokeAlign, StrokeLayer, TextKind, TextObject,
+    AppearanceItem, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, SVG_EVENTS, StrokeAlign, StrokeLayer, TextKind, TextObject, Unit,
 };
 use vectorcraft_doc::{CharStyle, ImageBlob, Justify};
 use vectorcraft_effects::stroke::{self, Written, WrittenShape};
-use vectorcraft_geom::shapes::KAPPA;
-use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath};
 
 use vectorcraft_text::{FontDb, FontFace};
 
@@ -19,6 +20,8 @@ use crate::{
     EDITING_NS, Encoding, ExportOptions, ImageMode, LinkedImage, ObjectIds, Output, Profile, Styling, base64_encode, body_hash, fmt_num, fnv1a,
     xml_escape,
 };
+
+use craft_svg::write::SvgWriter;
 
 use crate::css::{self, Props, blend_css, css_string, font_descriptor};
 
@@ -37,8 +40,18 @@ use text::FontUse;
 const UNIQUE_PLACEHOLDER: &str = "u_vc_unique_-";
 
 pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
+    vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native))
+}
+
+fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
     // Live geometry effects (Roughen, Warp, Offset Path, Effect → Pathfinder…) export as their result.
-    let baked = vectorcraft_effects::bake_document(doc);
+    // An instance of a symbol whose art has such effects is written as that art placed by the
+    // instance and then baked, as the canvas draws it; other symbols keep one `<symbol>` def.
+    // Hidden layers and objects are written when the options keep them; layers that do not print
+    // always are. `native` (Preserve Editing) is the document as it is, with its live effects.
+    let hidden = opts.hidden_layers;
+    let layers = vectorcraft_effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden };
+    let baked = vectorcraft_effects::bake_document_placing_symbols(doc, true, layers);
     let doc = baked.as_ref().unwrap_or(doc);
     if opts.object_ids != ObjectIds::Unique {
         return write(doc, opts, native, "");
@@ -67,6 +80,28 @@ fn update_editing_hash(svg: &mut String) {
     if new_h != old_h {
         *svg = svg.replacen(&format!("hash=\"{old_h}\""), &format!("hash=\"{new_h}\""), 1);
     }
+}
+
+/// The unit and suffix an export without `units` writes the root size in: the document's SVG unit
+/// ([`Unit::svg_unit`]), or points when the document is in points and the SVG it was opened from
+/// gave its size in points ([`Document::svg_size_in_points`], #11605). `None`: bare numbers, one
+/// per point.
+fn native_size_unit(doc: &Document) -> Option<(Unit, &'static str)> {
+    match doc.units.svg_unit() {
+        Some(unit) => Some((unit, unit.svg_suffix()?)),
+        None => (doc.units == Unit::Points && doc.svg_size_in_points).then_some((Unit::Points, "pt")),
+    }
+}
+
+/// Format physical dimensions (inches, mm, cm) with enough precision and significant digits
+/// that small nonzero sizes do not round to zero or distort relative aspect ratio.
+fn physical_num(v: f64) -> String {
+    if !v.is_finite() || v <= 0.0 {
+        return "0".into();
+    }
+    let leading_zeros = (-v.log10().floor() as i32).max(0);
+    let decimals = (leading_zeros + 3).max(3);
+    if decimals > 14 { format!("{v:e}") } else { fmt_num(v, decimals as u8) }
 }
 
 /// `doc` as SVG with `opts`, the native file `native` embedded for Preserve Editing, its generated
@@ -99,6 +134,7 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
         brushes: None,
         knockout: doc.page_knockout,
         anonymous: false,
+        suppress_identity: false,
         knockout_filters: HashMap::new(),
         region_boxes: None,
         art_reach: HashMap::new(),
@@ -108,6 +144,7 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
         linked: Vec::new(),
         instance_xf: Affine::IDENTITY,
         symbols: HashMap::new(),
+        symbol_lookup: doc.symbol_boxes(),
         symbol_nest: 0,
         symbol_nodes: 0,
         inline_graphic: false,
@@ -120,6 +157,9 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
         non_latin1_names: false,
         foreign_ns: BTreeMap::new(),
         bound: HashMap::new(),
+        spot_swatches: doc.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect(),
+        converted_colors: HashSet::new(),
+        noted_sources: paint::SourceInkLists::default(),
     };
     w.assign_name_ids();
     w.assign_bound_ids();
@@ -149,30 +189,49 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
         opts.encoding
     };
     let nl = if opts.minify { "" } else { "\n" };
-    let mut out = String::new();
+    let mut svg = SvgWriter::fragment();
     // A file in neither UTF-8 nor UTF-16 must name its encoding.
     if !opts.minify || encoding == Encoding::Latin1 {
-        out.push_str(&format!("<?xml version=\"1.0\" encoding=\"{}\"?>{nl}", encoding.xml_name()));
+        svg.decl(encoding.xml_name(), nl);
     }
     if opts.styling == Styling::StyleEntities && !w.classes.is_empty() {
-        out.push_str("<!DOCTYPE svg [");
-        for (i, c) in w.classes.iter().enumerate() {
-            out.push_str(&format!("{nl}{}<!ENTITY st{} \"{}\">", w.indent(1), i + 1, entity_value(c)));
-        }
-        out.push_str(&format!("{nl}]>{nl}"));
+        let entities = w
+            .classes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{}<!ENTITY st{} \"{}\">", w.indent(1), i + 1, entity_value(c)))
+            .collect::<Vec<_>>()
+            .join(nl);
+        svg.doctype_internal("svg", &entities, nl);
     }
-    let (ww, hh) = (w.num(rect.width()), w.num(rect.height()));
-    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+    // A positive pixel size that the chosen decimals round to 0 is written with enough digits to stay positive.
+    let nonzero = |v: f64, s: String| if v > 0.0 && s == "0" { physical_num(v) } else { s };
+    let (ww, hh) = (nonzero(rect.width(), w.num(rect.width())), nonzero(rect.height(), w.num(rect.height())));
+    let mut root = svg.root().attr("xmlns:xlink", "http://www.w3.org/1999/xlink");
     for (ns, prefix) in &w.foreign_ns {
-        out.push_str(&format!(" xmlns:{prefix}=\"{}\"", xml_attr_escape(ns)));
+        root = root.attr(&format!("xmlns:{prefix}"), ns);
     }
     if w.tiny() {
-        out.push_str(" version=\"1.2\" baseProfile=\"tiny\"");
+        root = root.attr("version", "1.2").attr("baseProfile", "tiny");
     }
     if !opts.responsive {
-        out.push_str(&format!(" width=\"{ww}\" height=\"{hh}\""));
+        // Explicit SVG Options override the document unit; absence keeps its native save behavior.
+        if let Some(unit) = opts.units {
+            // Pixels are written bare at one per point.
+            let (width, height) =
+                (nonzero(rect.width(), unit.length(rect.width(), opts.decimals)), nonzero(rect.height(), unit.length(rect.height(), opts.decimals)));
+            root = root.attr("width", &width).attr("height", &height);
+        } else if let Some((unit, suffix)) = native_size_unit(doc) {
+            let w_val = physical_num(unit.from_pt(rect.width()));
+            let h_val = physical_num(unit.from_pt(rect.height()));
+            root = root.attr("width", format_args!("{w_val}{suffix}")).attr("height", format_args!("{h_val}{suffix}"));
+        } else {
+            root = root.attr("width", &ww).attr("height", &hh);
+        }
     }
-    out.push_str(&format!(" viewBox=\"0 0 {ww} {hh}\">{nl}"));
+    root.attr("viewBox", format_args!("0 0 {ww} {hh}")).open();
+    let mut out = svg.as_str().to_string();
+    out.push_str(nl);
     let css = opts.styling == Styling::InternalCss && !w.classes.is_empty();
     let fonts = w.font_faces();
     if !w.defs.is_empty() || css || !fonts.is_empty() {
@@ -230,10 +289,16 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
     out.push_str(&w.body);
     out.push_str("</svg>");
     out.push_str(nl);
+    w.warn_converted_colors();
     Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, encoding }
 }
 
-type ColorizedKey = (String, u32, u32, Option<[u8; 3]>);
+/// A colorized image's pixels as written: the image's key and size, the color when it is in the
+/// pixels, and whether the image is opaque. An opaque image also carries its color's model and
+/// component bits, since its midtones are tints in that model.
+type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<[u32; 5]>);
+
+type SharedImageKey = (String, u32, u32, Option<String>);
 
 struct Writer<'a> {
     doc: &'a Document,
@@ -264,6 +329,8 @@ struct Writer<'a> {
     knockout: bool,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
+    /// Suppress duplicate object identity while retaining character links.
+    suppress_identity: bool,
     /// The filters that paint art black keeping its alpha (knockout masks), by the region
     /// attributes they were defined with.
     knockout_filters: HashMap<String, String>,
@@ -286,6 +353,9 @@ struct Writer<'a> {
     instance_xf: Affine,
     /// What each symbol's instances can share, by symbol name (see [`Writer::symbol_use`]).
     symbols: HashMap<String, SymbolDef>,
+    /// The document's symbols, found by name ([`vectorcraft_doc::SymbolBoxes::symbol`]) in time
+    /// independent of how many symbols the document holds.
+    symbol_lookup: vectorcraft_doc::SymbolBoxes<'a>,
     /// Symbols being written inside one another (instances nested deeper are left out: a symbol
     /// can't contain itself).
     symbol_nest: u32,
@@ -297,9 +367,8 @@ struct Writer<'a> {
     inline_graphic: bool,
     /// The characters type uses from each face ([`ExportOptions::embed_fonts`]).
     fonts: Vec<FontUse>,
-    /// Images written once in the defs and drawn with `<use>`, by key and size: the pieces an
-    /// envelope cuts a distorted image into share its pixels.
-    shared_images: HashMap<(String, u32, u32), String>,
+    /// Image definitions shared by pixel key, dimensions, and the exported link, if any.
+    shared_images: HashMap<SharedImageKey, String>,
     /// Counts and generated PNG hrefs for gray images, keyed by source, size and baked RGB.
     colorized_counts: HashMap<ColorizedKey, usize>,
     colorized_hrefs: HashMap<ColorizedKey, String>,
@@ -314,4 +383,10 @@ struct Writer<'a> {
     /// Include Variable Data: the objects text variables are bound to, with the element id each
     /// was written with, once written ([`Writer::note_bound`]).
     bound: HashMap<NodeId, variables::Bound>,
+    /// The names of the document's spot swatches, collected once for [`Writer::note_color`].
+    spot_swatches: HashSet<&'a str>,
+    /// The CMYK, Lab and spot colors written as sRGB, each once ([`Writer::note_color`]).
+    converted_colors: HashSet<String>,
+    /// Shared source lists already reported by this export, retained while temporary art is dropped.
+    noted_sources: paint::SourceInkLists,
 }

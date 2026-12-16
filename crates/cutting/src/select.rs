@@ -11,9 +11,9 @@
 //! a compound path is one shape, and type, symbols, blends, envelopes and repeats are made into
 //! outlines in the geometry step.
 
+use craft_geom::Rect;
 use vectorcraft_cutjob::{CuttingSettings, Op, OpKind};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::Rect;
 
 use crate::edge::{Edge, own_edge};
 use crate::ops::own_op;

@@ -5,7 +5,8 @@
 //! Contents (`AIDeformEditModeKey`), a warp's style, bend, distortions and orientation
 //! (`DeformStyle`, `DeformValue`, `DeformHoriz`, `DeformVert`, `Rotate`), with Distort Appearance
 //! the size of the box the contents map from (`AIDeformArtWidthKey`, `AIDeformArtHeightKey`), the
-//! contents in an `X=` … `X+` block (while they are edited, the grid) as `AIDeformArtKey`, and the
+//! contents in an `X=` … `X+` block (in a symbol's art, in the canvas's space with y down; while
+//! they are edited, the grid) as `AIDeformArtKey`, and the
 //! kind (`AIDeformStyle`: 1 a warp, 2 a mesh, 3 a top object); then the distorted art on plain
 //! lines, and the plugin's `XP` after it. A top object's outline is the edge of the grid written
 //! for it, one grid edge to each segment of its sides, a side with fewer segments than the side
@@ -15,19 +16,19 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData};
 use kurbo::{CubicBez, ParamCurve, Point, Vec2};
 use vectorcraft_doc::live::{
     Coons, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint, PreserveShape, WARP_NET, envelope_content_boxes,
     envelope_grid, envelope_stroke_margin, warp_grid,
 };
-use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::{Affine, PathData};
+use vectorcraft_doc::{Document, Node, NodeKind};
 
-use super::{MAX_NEST, Writer, Xy, hide};
+use super::{EnvelopeContents, MAX_NEST, Writer, Xy, hide};
 use crate::import::{DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, envelope_outline, envelope_upright, warp_number};
 use crate::ps;
 
-pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes of type, envelopes without contents, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes on the layers of a large canvas or in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes and images with a Warp, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
+pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes without contents, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes and images with a Warp, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
 
 /// The most rows or columns of an envelope's grid written (Make with Mesh's own limit, and the
 /// reader's).
@@ -58,6 +59,15 @@ fn holds_type(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Text(_)) || n.children().is_some_and(|c| c.iter().any(|k| holds_type(k)))
 }
 
+/// Is all the type in `n`, and in anything in it, type the reader can make an envelope's contents
+/// of: none of it is a frame of threaded type or has text wrap options.
+fn type_reads_back(n: &Node, doc: &Document) -> bool {
+    match &n.kind {
+        NodeKind::Text(_) => n.extras().wrap.is_none() && !doc.text_threads.iter().any(|th| th.contains(&n.id)),
+        _ => n.children().is_none_or(|c| c.iter().all(|k| type_reads_back(k, doc))),
+    }
+}
+
 /// The record of envelope `n` (its parts given), or `None` where the reader would open it in
 /// another shape than it has, or not as an envelope.
 fn record(
@@ -73,7 +83,7 @@ fn record(
     // Distort Appearance on.
     let whole = (0.0..=100.0).contains(&fidelity) && fidelity.fract() == 0.0;
     let margin_kept = !options.distort_appearance && options.bounds_margin != [0.0; 4];
-    if content.is_empty() || frame != Affine::IDENTITY || !whole || margin_kept || content.iter().any(|c| holds_type(c)) {
+    if content.is_empty() || frame != Affine::IDENTITY || !whole || margin_kept {
         return None;
     }
     let mut keys = String::new();
@@ -168,8 +178,7 @@ fn as_read(m: &GradientMesh) -> Option<(u32, u32, Vec<GridPoint>)> {
 
 /// Does the reader lay out grid `pts` (`rows`×`cols` patches) as it is written?
 fn reads_as_written(rows: usize, cols: usize, pts: &[GridPoint]) -> bool {
-    let points =
-        pts.iter().map(|(p, handles)| MeshPoint { p: *p, color: vectorcraft_color::Color::BLACK, opacity: 1.0, handles: *handles }).collect();
+    let points = pts.iter().map(|(p, handles)| MeshPoint::new(*p, vectorcraft_color::Color::BLACK, 1.0, *handles)).collect();
     let mesh = GradientMesh { rows: rows as u32, cols: cols as u32, points };
     envelope_upright(&mesh).is_some_and(|(r, c, read)| (r as usize, c as usize) == (rows, cols) && read == pts)
 }
@@ -347,17 +356,26 @@ fn top_object_grid(path: &PathData, corners: Option<[u32; 4]>) -> Option<(usize,
 
 impl Writer<'_> {
     /// Envelope `n`, of transparency `xy`, as a live envelope (see the module's form), outside opacity
-    /// masks' art, pattern tiles, art cut to a clipping object and the layers of a large canvas. False,
-    /// writing nothing, where it is written as its art instead: where the reader would open it in
-    /// another shape, or some of it is left out for the object limit ([`Self::take_objects`]).
+    /// masks' art, pattern tiles and art cut to a clipping object. On a large canvas it is written at
+    /// the document's reduced size, its saved box size included, which the reader reads at the
+    /// declared scale. Type in its contents is written as type, which the reader makes the
+    /// envelope's contents again.
+    /// False, writing nothing, where it is written as its art instead: where the reader would open it
+    /// in another shape, or with its type as drawn art (threaded type, type with text wrap options,
+    /// type written as its outlines), or some of it is left out for the object limit
+    /// ([`Self::take_objects`]).
     pub(super) fn envelope(&mut self, n: &Node, xy: Xy) -> bool {
         let NodeKind::Envelope { content, kind, fidelity, editing, options, frame } = &n.kind else { return false };
-        if self.hidden > 0 || self.clip.is_some() || self.nest >= MAX_NEST || !self.symbols_live || self.checks_left == 0 {
+        if self.hidden > 0 || self.clip.is_some() || self.nest >= MAX_NEST || self.checks_left == 0 {
+            return false;
+        }
+        if content.iter().any(|c| holds_type(c)) && !content.iter().all(|c| type_reads_back(c, self.doc)) {
             return false;
         }
         let Some(record) = record(n, content, kind, *fidelity, *editing, options, **frame) else { return false };
         let start = self.body.len();
         let (state, gs, charges, bound) = (self.state, self.gs, self.charges(), self.bound.len());
+        let (outlined, texts, warnings) = (self.outlined, self.texts.written(), self.warnings.len());
         self.nest += 1;
         self.hidden += 1;
         // The group before the dictionary: the grid, or the contents while they are edited.
@@ -365,7 +383,7 @@ impl Writer<'_> {
         let opened = self.open_group("u");
         if opened {
             if *editing {
-                self.contents(content);
+                self.contents(content, false);
             } else {
                 self.grid(record.grid.as_ref());
             }
@@ -383,23 +401,38 @@ impl Writer<'_> {
         if *editing {
             self.grid(record.grid.as_ref());
         } else if self.open_group("u") {
-            self.contents(content);
+            // In a symbol's art, the contents in the dictionary are in the canvas's space, y down.
+            let to_art = self.to_art;
+            if self.in_symbol {
+                self.to_art = Affine::translate(self.canvas_origin) * to_art;
+            }
+            self.contents(content, true);
+            self.to_art = to_art;
             self.end_group("U", Xy::PLAIN);
         }
         let block = std::mem::replace(&mut self.body, outer);
         hide(&block, &mut self.body);
         (self.state, self.gs, self.block_end) = (at_block, None, usize::MAX);
         let _ = writeln!(self.body, "%_X+\n%_ (AIDeformArtKey) ,\n%_{} /Int (AIDeformStyle) ,\n%_;\n%_\n%_9 () XW", record.style);
+        // Type in the contents written as its outlines would open as drawn art, not as type.
+        let outlines = self.outlined != outlined;
         self.hidden -= 1;
         self.nest -= 1;
         // The distorted art, which takes the envelope's lock, visibility, transparency, name and
-        // opacity mask.
+        // opacity mask. The reader opens the envelope live, wrapping type by its bounds, so its text
+        // wrap options stay in the art's dictionary.
         self.state(n.locked, !n.visible);
-        self.drawn_art(n, xy, None);
-        if !opened || self.left_out_since(charges) {
+        self.drawn_art(n, xy, None, false);
+        if !opened || outlines || self.left_out_since(charges) {
             let lines = self.body.split_off(start);
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
+            // The stories of the type in the lines taken out go with them.
+            self.texts.take_back(texts);
+            // The warnings of art written as its art again are that art's.
+            if !self.left_out_since(charges) {
+                self.warnings.truncate(warnings);
+            }
             (self.state, self.gs, self.block_end) = (state, gs, usize::MAX);
             return false;
         }
@@ -408,25 +441,32 @@ impl Writer<'_> {
         true
     }
 
-    /// An envelope's contents.
-    fn contents(&mut self, content: &[Arc<Node>]) {
+    /// An envelope's contents, where type may be written as type ([`Self::text`]): `copied` when
+    /// they are in its dictionary, where the reader reads a copy of each text object.
+    fn contents(&mut self, content: &[Arc<Node>], copied: bool) {
+        let previous = self.contents_level;
+        let level = (self.hidden, self.nest);
         for c in content {
+            self.contents_level = Some(EnvelopeContents { level, copied, member: c.id });
             self.node(c);
         }
+        self.contents_level = previous;
     }
 
     /// An envelope's grid, when it has one, as a gray gradient mesh (`/Mesh X!` … `/End X!`): its
     /// size (`[cols rows] /Size`), then each patch's place (`[col row] /P`), its four corners
     /// (`/N`: gray, opacity, the point, the handle towards the next corner and a weight, the handle
-    /// towards the previous one and a weight, in art space), from its top left one down, across and
-    /// up, and `/E`. One object.
+    /// towards the previous one and a weight, in art space; in a symbol's art, in the space a
+    /// gradient mesh's corners are written in there), from its top left one down, across and up,
+    /// and `/E`. One object.
     fn grid(&mut self, grid: Option<&(usize, usize, Vec<GridPoint>)>) {
         let Some((rows, cols, pts)) = grid else { return };
         if !self.take_objects(1) {
             return;
         }
         let (rows, cols, width) = (*rows, *cols, cols + 1);
-        let to_art = self.to_art;
+        // In a symbol's art, corners are written in the space a gradient mesh's are written in there.
+        let to_art = if self.in_symbol { self.instance_space } else { self.to_art };
         let s = &mut self.body;
         let _ = writeln!(s, "/Mesh X!\n2 /Version X#\n/Cartesian /Type X#\n[{cols} {rows}] /Size X#\n/Data X#\n/DeviceGray /CS X#");
         let num = |s: &mut String, v: f64| {
@@ -456,5 +496,62 @@ impl Writer<'_> {
             }
         }
         s.push_str("/End X!\n");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A closed outline through `points`, each side a straight segment.
+    fn outline(points: &[(f64, f64)]) -> PathData {
+        let mut bp = kurbo::BezPath::new();
+        for (i, &(x, y)) in points.iter().enumerate() {
+            if i == 0 {
+                bp.move_to((x, y));
+            } else {
+                bp.line_to((x, y));
+            }
+        }
+        bp.close_path();
+        PathData::from_bezpath(&bp)
+    }
+
+    fn assert_near(got: Option<Point>, want: (f64, f64)) {
+        let Some(got) = got else { panic!("no grid point") };
+        assert!(got.distance(Point::new(want.0, want.1)) < 1e-9, "{got:?} is not {want:?}");
+    }
+
+    /// A top object with two segments on each side is written as a 2 × 2 grid whose middle point
+    /// blends the four sides' middles less the four corners.
+    #[test]
+    fn a_top_object_with_two_segments_a_side_gets_its_middle_point_from_the_sides() {
+        let path = outline(&[(30.0, 10.0), (100.0, 0.0), (170.0, 10.0), (180.0, 50.0), (170.0, 90.0), (100.0, 90.0), (30.0, 90.0), (30.0, 50.0)]);
+        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 2, 4, 6])) else { panic!("the outline is written as a grid") };
+        assert_eq!((rows, cols), (2, 2));
+        // (100, 0) and (100, 90) halved, (30, 50) and (180, 50) halved, less the corners' mean.
+        assert_near(pts.get(4).map(|q| q.0), (105.0, 45.0));
+    }
+
+    /// Three segments across and two down: each middle point is weighted by its column across and
+    /// its row down, not the other way around.
+    #[test]
+    fn a_top_object_wider_than_it_is_tall_blends_by_column_across_and_row_down() {
+        let path = outline(&[
+            (0.0, 0.0),
+            (40.0, -6.0),
+            (80.0, 4.0),
+            (120.0, 0.0),
+            (126.0, 40.0),
+            (120.0, 80.0),
+            (80.0, 86.0),
+            (40.0, 84.0),
+            (0.0, 80.0),
+            (-4.0, 40.0),
+        ]);
+        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 3, 5, 8])) else { panic!("the outline is written as a grid") };
+        assert_eq!((rows, cols), (2, 3));
+        assert_near(pts.get(5).map(|q| q.0), (39.0 + 1.0 / 3.0, 39.0));
+        assert_near(pts.get(6).map(|q| q.0), (82.0 + 2.0 / 3.0, 45.0));
     }
 }

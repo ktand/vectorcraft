@@ -12,14 +12,28 @@ fn app() -> VectorcraftApp {
     app
 }
 
+/// Every shape painted, those moved into a paint slot (a list of shapes: the canvas's picture, under the art)
+/// among them.
+fn flat(shapes: &[egui::epaint::ClippedShape]) -> Vec<&egui::Shape> {
+    fn add<'a>(shape: &'a egui::Shape, all: &mut Vec<&'a egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(list) => list.iter().for_each(|s| add(s, all)),
+            other => all.push(other),
+        }
+    }
+    let mut all = Vec::new();
+    shapes.iter().for_each(|c| add(&c.shape, &mut all));
+    all
+}
+
 /// One headless canvas frame on an 800 × 600 window; the texts it painted.
 fn frame_texts(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<String> {
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
     let mut out = ctx.run_ui(raw, |ui| crate::canvas::show(app, ui));
     out.textures_delta.clear();
-    out.shapes
-        .iter()
-        .filter_map(|c| match &c.shape {
+    flat(&out.shapes)
+        .into_iter()
+        .filter_map(|shape| match shape {
             egui::Shape::Text(t) => Some(t.galley.text().to_string()),
             _ => None,
         })
@@ -31,7 +45,7 @@ fn frame_texts(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<String> {
 #[test]
 fn the_cutting_view_draws_the_mat_as_printed() {
     let mut app = app();
-    let ctx = egui::Context::default();
+    let ctx = crate::testing::ui_context();
     let texts = frame_texts(&mut app, &ctx);
     assert!(!texts.iter().any(|t| t == "12 × 12 in"), "hidden by default: {texts:?}");
     assert!(crate::menus::checked(&app, "view.cutting", &json!({})) != Some(true));
@@ -61,7 +75,7 @@ fn the_cutting_view_draws_the_mat_as_printed() {
 #[test]
 fn labels_thin_out_when_zoomed_out() {
     let mut app = app();
-    let ctx = egui::Context::default();
+    let ctx = crate::testing::ui_context();
     app.run("view.cutting", json!({})).unwrap();
     app.run("view.setZoom", json!({"zoom": 10})).unwrap();
     let texts = frame_texts(&mut app, &ctx);
@@ -73,7 +87,7 @@ fn labels_thin_out_when_zoomed_out() {
 #[test]
 fn the_cutting_view_numbers_the_toolpaths() {
     let mut app = app();
-    let ctx = egui::Context::default();
+    let ctx = crate::testing::ui_context();
     for x in [10, 150] {
         app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 50, "height": 50})).unwrap();
     }
@@ -92,7 +106,7 @@ fn the_cutting_view_numbers_the_toolpaths() {
 #[test]
 fn the_job_is_kept_until_the_document_changes() {
     let mut app = app();
-    let ctx = egui::Context::default();
+    let ctx = crate::testing::ui_context();
     let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
     let a = crate::cutting::job(&app, &ctx).unwrap();
     app.run("select.set", json!({"ids": [id]})).unwrap();
@@ -111,7 +125,7 @@ fn playback_moves_the_blade_and_stops_at_the_end() {
     use crate::cutting::{Playback, SPEEDUP, playback, set_playback, tick};
     let mut app = app();
     app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-    let ctx = egui::Context::default();
+    let ctx = crate::testing::ui_context();
     let made = crate::cutting::job(&app, &ctx).unwrap();
     let sim = &made.as_ref().as_ref().unwrap().sim;
     let at = |time: f64| {
@@ -141,7 +155,7 @@ fn playback_moves_the_blade_and_stops_at_the_end() {
 fn the_playback_bar_shows_over_the_canvas_in_cutting_view() {
     let mut app = app();
     app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 100, "height": 80})).unwrap();
-    let ctx = egui::Context::default();
+    let ctx = crate::testing::ui_context();
     let twice = |app: &mut VectorcraftApp| {
         frame_texts(app, &ctx);
         frame_texts(app, &ctx)
@@ -161,12 +175,17 @@ fn the_playback_bar_shows_over_the_canvas_in_cutting_view() {
 /// bounds.
 fn red_rings(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<egui::Rect> {
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
-    let red = crate::theme::Tokens::get(ctx).bleed;
-    let mut out = ctx.run_ui(raw, |ui| crate::canvas::show(app, ui));
+    let mut red = egui::Color32::TRANSPARENT;
+    let mut out = ctx.run_ui(raw, |ui| {
+        // The colour of what is wrong, as the overlay takes it from the theme.
+        let env = craft::ui::runtime::env::Env::of(ui);
+        red = craft::ui::style::StyleCx::of_env(ui.ctx(), &env).color(env.tokens.color.status.bad.solid).egui();
+        crate::canvas::show(app, ui);
+    });
     out.textures_delta.clear();
-    out.shapes
-        .iter()
-        .filter_map(|c| match &c.shape {
+    flat(&out.shapes)
+        .into_iter()
+        .filter_map(|shape| match shape {
             egui::Shape::Path(p) if p.points.len() == 5 && p.stroke.color == egui::epaint::ColorMode::Solid(red) => {
                 Some(egui::Rect::from_points(&p.points))
             }
@@ -181,7 +200,7 @@ fn red_rings(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<egui::Rect> {
 fn the_cut_border_shows_what_can_be_cut() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 612, "height": 792})).unwrap();
-    let ctx = egui::Context::default();
+    let ctx = crate::testing::ui_context();
     app.ui_ctx = Some(ctx.clone());
     app.run("view.cutting", json!({})).unwrap();
     app.run("view.setZoom", json!({"zoom": 50})).unwrap();
@@ -202,7 +221,7 @@ fn the_cut_border_shows_what_can_be_cut() {
 #[test]
 fn the_cutting_view_says_the_cut_goes_into_a_corner() {
     let mut app = app();
-    let ctx = egui::Context::default();
+    let ctx = crate::testing::ui_context();
     app.run("view.cutting", json!({})).unwrap();
     app.run("view.setZoom", json!({"zoom": 100})).unwrap();
     let note = "Cut into the top right corner: see Send to Cutter";
@@ -233,19 +252,22 @@ fn a_mirrored_or_moved_jobs_toolpaths_lie_on_the_art() {
         let st = app.session.active().unwrap();
         let pl = vectorcraft_cutting::placement::place(&vectorcraft_cutting::settings(&st.doc), &st.doc).unwrap();
         let to_doc = crate::canvas::cutting_overlay::toolpaths_to_doc(app, &pl, moved);
-        (moved, p.into_iter().map(|(x, y)| to_doc * vectorcraft_geom::Point::new(x, y)).collect::<Vec<_>>())
+        (moved, p.into_iter().map(|(x, y)| to_doc * craft_geom::Point::new(x, y)).collect::<Vec<_>>())
     };
-    let inside = |q: &vectorcraft_geom::Point| q.x > 19.0 && q.x < 61.0 && q.y > 29.0 && q.y < 71.0;
+    let inside = |q: &craft_geom::Point| q.x > 19.0 && q.x < 61.0 && q.y > 29.0 && q.y < 71.0;
     let (moved, plain) = first(&mut app);
     assert_eq!(moved, [0.0, 0.0]);
+    assert!(plain.len() >= 4, "the square's corners: {plain:?}");
     assert!(plain.iter().all(inside), "{plain:?}");
     app.run("cutting.settings.set", json!({"mirror": true})).unwrap();
     let (_, mirrored) = first(&mut app);
+    assert_eq!(mirrored.len(), plain.len());
     assert!(mirrored.iter().all(inside), "over the art: {mirrored:?}");
     for mirror in [true, false] {
         app.run("cutting.settings.set", json!({"mirror": mirror, "jobCorner": "bottomRight"})).unwrap();
         let (moved, cornered) = first(&mut app);
         assert!(moved[0] > 100.0 && moved[1] > 100.0, "the job did move: {moved:?}");
+        assert_eq!(cornered.len(), plain.len());
         assert!(cornered.iter().all(inside), "over the art, mirrored {mirror}: {cornered:?}");
     }
 }

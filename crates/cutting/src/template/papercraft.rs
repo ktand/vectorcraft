@@ -10,7 +10,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 
-use vectorcraft_geom::{PathData, SubPath};
+use craft_geom::{PathData, SubPath};
 
 use super::unfold::{MAX_FACES, Solid, V3, align, boundary, flat, overlap, tab_shape};
 use super::{Edge, Net, P, polygon};
@@ -290,7 +290,7 @@ pub(super) fn papercraft(mut s: Solid, size_mm: f64, tab: f64, row_mm: f64) -> R
         outlines.push(outline);
     }
     let piece_of = |face: usize| placed[face].as_ref().map_or(0, |(pi, _)| *pi);
-    let moved = |sp: &SubPath, d: (f64, f64)| PathData::single(sp.clone()).transformed(vectorcraft_geom::Affine::translate(d)).subpaths;
+    let moved = |sp: &SubPath, d: (f64, f64)| PathData::single(sp.clone()).transformed(craft_geom::Affine::translate(d)).subpaths;
     let mut cut = vec![];
     for (pi, o) in outlines.iter().enumerate() {
         cut.extend(moved(o, shift[pi]));

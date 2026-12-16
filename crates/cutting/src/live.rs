@@ -49,9 +49,9 @@ pub fn refresh(d: &mut Document) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Affine, Rect, shapes};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::Appearance;
-    use vectorcraft_geom::{Affine, Rect, shapes};
 
     use super::*;
     use crate::{set_settings, settings};

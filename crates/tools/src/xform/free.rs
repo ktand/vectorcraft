@@ -8,13 +8,13 @@
 //! corner on the diagonal through the opposite corner. After a rotation the box stays turned with
 //! the selection, as the Selection tool's does: its handles scale, shear and distort along the selection's own sides.
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::OrientedBox;
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use super::{BLUE, polygon, rect_corners};
 use crate::bbox::{Handle, hit_handle, in_rotate_zone, move_delta, rotate_for_drag, scale_for_drag};
-use crate::guides::{PointSnap, Targets};
+use crate::guides::PointSnap;
 use crate::select::{handle_cursor, matrix_json, screen_handle, selection_box};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -111,6 +111,21 @@ pub fn shear_for_side(r: Rect, h: Handle, d: Vec2, from_center: bool) -> Affine 
         }
     };
     Affine::translate(o.to_vec2()) * m * Affine::translate(-o.to_vec2())
+}
+
+/// The displayed shear angle in degrees, with the same sign as the Shear tool.
+pub(crate) fn shear_angle(handle: Handle, a: Affine) -> f64 {
+    let [_, vertical, horizontal, ..] = a.as_coeffs();
+    let slope = if matches!(handle, Handle::Top | Handle::Bottom) { horizontal } else { vertical };
+    0.0 - slope.atan().to_degrees()
+}
+
+/// The shear cursor along the handle's edge at its angle on screen.
+pub(crate) fn shear_cursor(handle: Handle, shown: f64) -> Cursor {
+    match screen_handle(handle, shown) {
+        Handle::Top | Handle::Bottom | Handle::TopLeft | Handle::BottomRight => Cursor::ShearH,
+        _ => Cursor::ShearV,
+    }
 }
 
 /// Corner index (TL, TR, BR, BL) for a corner handle.
@@ -237,7 +252,11 @@ impl FreeTransformTool {
                 self.measure = cx.transform_tools_guides.then(|| (p, cx.size_label(nr.width(), nr.height())));
                 bx.conjugate(a)
             }
-            Op::Shear(h) => bx.conjugate(shear_for_side(bx.rect, h, local, m.alt)),
+            Op::Shear(h) => {
+                let a = shear_for_side(bx.rect, h, local, m.alt);
+                self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", shear_angle(h, a))));
+                bx.conjugate(a)
+            }
             Op::Rotate => {
                 let (a, deg) = rotate_for_drag(bx.center(), d.start, p, shift);
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
@@ -265,7 +284,7 @@ impl Tool for FreeTransformTool {
                 self.drag = None;
                 let Some(bx) = selection_box(cx) else { return vec![] };
                 if let Some(op) = self.classify(cx, &bx, p, ev.mods) {
-                    self.targets = op.handle().is_some().then(|| PointSnap::scaling(cx, || Targets::for_scale(cx)));
+                    self.targets = op.handle().is_some().then(|| PointSnap::scaling_selection(cx));
                     self.drag = Some(Drag { op, bx, start: p, began: false });
                 }
                 vec![]
@@ -351,10 +370,7 @@ impl Tool for FreeTransformTool {
         match self.drag.map(|d| d.op).or_else(|| self.classify(cx, &bx, p, m)) {
             Some(Op::Rotate) => Cursor::rotate_about_in_view(bx.center(), p, cx.view_angle()),
             Some(Op::Move) => Cursor::Move,
-            Some(Op::Shear(h)) => match screen_handle(h, shown) {
-                Handle::Top | Handle::Bottom | Handle::TopLeft | Handle::BottomRight => Cursor::ShearH,
-                _ => Cursor::ShearV,
-            },
+            Some(Op::Shear(h)) => shear_cursor(h, shown),
             Some(Op::Scale(h)) => handle_cursor(h, shown),
             Some(Op::Corners(..)) => Cursor::Crosshair,
             None => Cursor::Arrow,
@@ -376,6 +392,15 @@ impl Tool for FreeTransformTool {
             }
             "constrain" => self.constrain = value.as_bool().unwrap_or(false),
             _ => {}
+        }
+    }
+
+    fn check_option(&self, key: &str, value: &Value) -> Result<(), String> {
+        use crate::option_check as c;
+        match key {
+            "mode" => c::one_of(key, value, &["free", "perspective", "distort", "freeDistort"]),
+            "constrain" => c::boolean(key, value),
+            _ => Err(c::unknown(key)),
         }
     }
 
@@ -435,6 +460,38 @@ mod tests {
         let r = matrix(&t.pointer(&cx, &ev(PointerKind::Drag, 213.0, 150.0))).transform_rect_bbox(Rect::new(100.0, 100.0, 200.0, 200.0));
         assert!((r.x1 - 216.0).abs() < 1e-9 && (r.x0 - 100.0).abs() < 1e-9, "{r:?}");
         assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 213.0, 150.0)), vec![Action::Commit]);
+    }
+
+    /// With Use Preview Bounds on, a handle drags the visual box, and Smart Guides line up the
+    /// selection's geometric edge with the other art's geometric edge.
+    #[test]
+    fn handle_drag_lines_up_geometric_edges_with_use_preview_bounds_on() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document, Node};
+        let mut d = Document::new(1000.0, 1000.0);
+        let l = d.layers[0].id;
+        let mut add = |r: Rect| {
+            let id = d.alloc_id();
+            let wide = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0);
+            d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), wide)).unwrap();
+            id
+        };
+        let a = add(Rect::new(100.0, 100.0, 200.0, 200.0));
+        add(Rect::new(300.0, 100.0, 400.0, 200.0));
+        let s = Selection { objects: vec![a], ..Default::default() };
+        let p = paint();
+        let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
+        // The right edge of the visual box (90 to 210) after a drag of its right-middle handle.
+        let right = |to: f64| {
+            let mut t = FreeTransformTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, 210.0, 150.0));
+            let a = t.pointer(&c, &ev(PointerKind::Drag, to, 150.0));
+            let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+            v["matrix"][0].as_f64().unwrap() * 210.0 + v["matrix"][4].as_f64().unwrap()
+        };
+        // The geometric edge 1 pt short of x = 300 lands on it; the visual edge 1 pt past does not.
+        assert!((right(309.0) - 310.0).abs() < 1e-9, "{}", right(309.0));
+        assert!((right(301.0) - 301.0).abs() < 1e-9, "{}", right(301.0));
     }
 
     /// In a view turned 90° the handles' cursors turn with the view.
@@ -722,5 +779,64 @@ mod tests {
         t.pointer(&cx(false), &ev(PointerKind::Down, 200.0, 200.0));
         t.pointer(&cx(false), &ev(PointerKind::Drag, 220.0, 230.0));
         assert!(t.overlays(&cx(false)).iter().all(|o| !matches!(o, Overlay::Measure { .. })));
+    }
+
+    /// The label a drag shows next to the pointer, and where.
+    fn shown_measure(t: &FreeTransformTool, cx: &ToolContext) -> Option<(Point, String)> {
+        t.overlays(cx).into_iter().find_map(|o| if let Overlay::Measure { p, text } = o { Some((p, text)) } else { None })
+    }
+
+    /// With Smart Guides' Transform Tools on, a Cmd side-handle shear shows its angle next to the
+    /// pointer, with the Shear tool's sign: the top side moved right and the right side moved down
+    /// by 20 pt on the 100 pt square slant 11.3° either way. Alt shears about the center.
+    #[test]
+    fn shear_drag_shows_its_angle_with_transform_tools_guides() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let cx = |on: bool| ToolContext { transform_tools_guides: on, ..cx(&d, &s, &p) };
+        let cmd = Mods { cmd: true, ..Default::default() };
+        let shear = |c: &ToolContext, from: (f64, f64), to: (f64, f64), m: Mods| {
+            let mut t = FreeTransformTool::default();
+            t.pointer(c, &ev(PointerKind::Down, from.0, from.1).with_mods(m));
+            let a = t.pointer(c, &ev(PointerKind::Drag, to.0, to.1).with_mods(m));
+            assert_eq!(a[0], Action::Begin("Shear".into()));
+            let shown = shown_measure(&t, c);
+            assert_eq!(t.pointer(c, &ev(PointerKind::Up, to.0, to.1).with_mods(m)), vec![Action::Commit]);
+            assert_eq!(shown_measure(&t, c), None, "the label goes with the drag");
+            shown
+        };
+        let on = cx(true);
+        let off = Vec2::new(on.tol(12.0), on.tol(12.0));
+        assert_eq!(shear(&on, (150.0, 100.0), (170.0, 100.0), cmd), Some((Point::new(170.0, 100.0) + off, "11.3°".into())));
+        assert_eq!(shear(&on, (200.0, 150.0), (200.0, 170.0), cmd), Some((Point::new(200.0, 170.0) + off, "-11.3°".into())));
+        // About the center the lever is half as long: atan(20 / 50).
+        let alt = Mods { alt: true, ..cmd };
+        assert_eq!(shear(&on, (150.0, 100.0), (170.0, 100.0), alt).map(|m| m.1), Some("21.8°".into()));
+        // A drag straight away from the side, at right angles to it, shears nothing.
+        assert_eq!(shear(&on, (150.0, 100.0), (150.0, 90.0), cmd).map(|m| m.1), Some("0.0°".into()));
+        assert_eq!(shear(&cx(false), (150.0, 100.0), (170.0, 100.0), cmd), None);
+    }
+
+    /// A handle drag that turns into a shear, and back into a scale, labels only what it does now.
+    #[test]
+    fn a_handle_drag_that_changes_operation_relabels_it() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let cx = ToolContext { transform_tools_guides: true, ..cx(&d, &s, &p) };
+        let cmd = Mods { cmd: true, ..Default::default() };
+        let mut t = FreeTransformTool::default();
+        t.pointer(&cx, &ev(PointerKind::Down, 150.0, 100.0));
+        t.pointer(&cx, &ev(PointerKind::Drag, 150.0, 90.0));
+        let size = cx.size_label(100.0, 110.0);
+        assert_eq!(shown_measure(&t, &cx).map(|m| m.1), Some(size.clone()));
+        let a = t.pointer(&cx, &ev(PointerKind::Drag, 170.0, 100.0).with_mods(cmd));
+        assert_eq!(a[..2], [Action::Cancel, Action::Begin("Shear".into())]);
+        assert_eq!(shown_measure(&t, &cx).map(|m| m.1), Some("11.3°".into()));
+        t.pointer(&cx, &ev(PointerKind::Drag, 150.0, 90.0));
+        assert_eq!(shown_measure(&t, &cx).map(|m| m.1), Some(size));
     }
 }

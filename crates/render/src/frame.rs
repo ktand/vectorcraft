@@ -1,3 +1,5 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use super::options::{AntiAlias, RenderOptions};
 use super::threads::single_threaded_context;
 use super::{
@@ -28,6 +30,10 @@ impl std::hash::Hasher for PtrHasher {
 }
 
 pub(crate) type PtrMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<PtrHasher>>;
+
+/// Source node, effect slot, ink plane, whether its editor marks paint neutrally and whether a
+/// transparent Bitmap effect around it paints its ink passes ([`Renderer::raster_key`]).
+pub(crate) type RasterKey = (usize, usize, Ink, bool, bool);
 
 /// The key of a cached stroke outline: ([`Renderer::stroke_owner`] of what owns the stroke, the
 /// stroke's place in it, width bits, tolerance level).
@@ -89,8 +95,8 @@ pub(crate) struct GeomEntry {
 /// A clipping path (kept alive so its address can't be reused) and the region it clips to.
 pub(crate) type ClipEntry = (Arc<Node>, Option<Arc<(BezPath, FillRule)>>);
 
-/// A clipping path (kept alive) and what it paints: its fills and its strokes ([`Node::clip_paint`]).
-pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>>);
+/// A clipping path (kept alive) and what it paints: its background, fills and strokes ([`Node::clip_paint`]).
+pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
 
 /// An object with effects (kept alive), the art drawn for it ([`Renderer::fx_art`]), and, when that
 /// art can be made from evaluated live objects (`fx::evaluates_live`) or from type, symbol art or
@@ -157,8 +163,9 @@ pub struct FrameStats {
     /// their object moved, or made over such rasters ([`RenderOptions::interacting`]), and those it
     /// drew at a drag's lower resolution ([`Self::previewed`]).
     pub moved: usize,
-    /// The filtered contents, shadows and glows the frame drew at a drag's lower resolution
-    /// ([`RenderOptions::dragging`]). [`Self::moved`] counts them too.
+    /// The filtered contents, shadows and glows the frame filtered at a drag's lower resolution
+    /// ([`RenderOptions::dragging`]). [`Self::moved`] counts them too, and counts alone a raster a
+    /// drag's earlier frame kept that this frame draws again.
     pub previewed: usize,
     /// What the frame drew in a way that depends on the frame's size: effect rasters and filter
     /// layers cropped to it or made at a lower resolution, blending groups drawn as layers past its
@@ -167,6 +174,8 @@ pub struct FrameStats {
     /// group or an effect's raster. A part of the frame rendered on its own can draw that art with
     /// other pixels than the whole frame does.
     pub view_sized: usize,
+    bounded_view_sized: usize,
+    view_sized_bounds: Option<Rect>,
     /// How many threads composed the frame from its two ink planes, in a CMYK document that shows
     /// transparency; 0 for other frames.
     pub ink_threads: usize,
@@ -180,14 +189,51 @@ pub struct FrameStats {
     /// functions), which this renderer doesn't see. A view that measured what changed through the
     /// renderer ([`crate::Renderer::changed`]) made the art then, and draws it with none made.
     pub three_d_built: usize,
+    /// The images of stacks of colorized images on one pixel grid ([`crate::Renderer::stack_of`])
+    /// the frame drew each on its own, the art below showing between them, because making the
+    /// stack's pixels was past the frame's budget for it: a frame drawn after makes them.
+    pub stacks_deferred: usize,
     pub micros: u64,
+}
+
+impl FrameStats {
+    /// A conservative enclosure in the frame's output pixels, when every view-sized operation has
+    /// a known bound. `None` leaves the choice to render the whole frame.
+    pub fn view_sized_bounds(&self) -> Option<Rect> {
+        self.view_sized_bounds.filter(|_| self.bounded_view_sized == self.view_sized)
+    }
+}
+
+impl super::Renderer {
+    /// Records an operation bounded by its own output clip. A nested effect can affect more than
+    /// its own clip once an ancestor filters or composites it, so only bound direct RGB output.
+    pub(crate) fn note_view_sized_clip(&mut self, f: &Frame, clip: Rect) {
+        self.stats.view_sized += 1;
+        if self.nested == 0 && self.offscreen_live == 0 && f.view == f.output && f.doc.color_mode == vectorcraft_doc::ColorMode::Rgb {
+            let bound = f.output.transform_rect_bbox(clip).inflate(1.0, 1.0);
+            if bound.is_finite() {
+                self.stats.bounded_view_sized += 1;
+                self.stats.view_sized_bounds = craft_geom::union_opt(self.stats.view_sized_bounds, Some(bound));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Frame<'a> {
     /// Drawing into a multithreaded context: vello filter layers must be rendered offscreen.
     pub(crate) mt: bool,
+    /// Drawing offscreen input or output other than an interactive screen view: a raster kept for
+    /// pans is filtered again after a pan by part of a pixel. Only frames drawn into the screen
+    /// view's own context (each ink plane of a CMYK screen view included) draw kept rasters
+    /// resampled at a fractional offset.
+    pub(crate) exact_pans: bool,
+    /// Set the flag if the incomplete paint would need a full render.
+    pub(crate) patch: Option<&'a std::cell::Cell<bool>>,
     pub(crate) doc: &'a Document,
+    pub(crate) brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
+    /// Original resources while drawing separated art. Opacity masks read these colors.
+    pub(crate) unseparated: Option<&'a Document>,
     /// `doc`'s symbol art boxes, which culling measures symbol instances by ([`SymbolBoxes::quick`]).
     pub(crate) symbols: &'a SymbolBoxes<'a>,
     pub(crate) view: Affine,
@@ -196,6 +242,8 @@ pub(crate) struct Frame<'a> {
     /// Size of one of this frame's pixels in document units.
     pub(crate) px: f64,
     pub(crate) opts: &'a RenderOptions,
+    /// The order-independent fingerprint of `opts.hidden`, shared by this frame's raster lookups.
+    pub(crate) hidden_inputs: u64,
     /// What colours paint as: screen colours, or one ink plane of a CMYK document (see [`ink`]).
     pub(crate) ink: Ink,
     /// Document → pixels of the output being drawn: `view` itself, except while an export draws
@@ -205,9 +253,106 @@ pub(crate) struct Frame<'a> {
     pub(crate) output: Affine,
     /// With Separations Preview, the tables placed images show the visible plates through.
     pub(crate) plates: Option<&'a crate::proof::PlateLut>,
+    /// Editor marks use blend-neutral coverage samples in the reference.
+    pub(crate) neutral_editor_marks: bool,
+    /// Reference paint, retaining an outer no-op boundary through nested groups.
+    pub(crate) editor_reference: u8,
+    /// Source paints after instance overrides, stain, and active color adjustments.
+    pub(crate) unseparated_art: Option<&'a Node>,
+    /// Set when an editor mark draws while tinting a solo plate.
+    pub(crate) editor_marks: Option<&'a std::cell::Cell<bool>>,
+    /// Track marks whose contribution depends on group blending.
+    pub(crate) blended_editor_marks: Option<&'a std::cell::Cell<bool>>,
+    pub(crate) blending_editor_marks: bool,
+    /// Paint complex editor marks white or black in a visibility probe.
+    pub(crate) editor_probe: Option<u8>,
 }
 
 impl Frame<'_> {
+    /// A cached raster can carry editor marks without calling their paint routines again.
+    pub(crate) fn raster_neutral_marks(&self, node: &Node) -> bool {
+        let missing_editor_marks = self.editor_marks.is_some_and(|marks| !marks.get());
+        let missing_blended_marks = self.blended_editor_marks.is_some_and(|marks| !marks.get());
+        if !(self.neutral_editor_marks || missing_editor_marks || missing_blended_marks) {
+            return false;
+        }
+        let holds_marks = crate::proof::raster_can_hold_editor_marks(self, node);
+        if let Some(marks) = self.editor_marks {
+            marks.set(marks.get() || holds_marks);
+        }
+        if let Some(marks) = self.blended_editor_marks {
+            // A cached subtree can contain its own blend groups.
+            marks.set(marks.get() || holds_marks);
+        }
+        self.neutral_editor_marks && holds_marks
+    }
+
+    pub(crate) fn editor_paint(&self, rgba: [u8; 4]) -> vello_cpu::peniko::Color {
+        if let Some(marks) = self.editor_marks
+            && rgba[..3] != [255; 3]
+        {
+            marks.set(true);
+            self.track_blended_editor_mark(true);
+        }
+        let probe = self.editor_probe.filter(|_| self.blending_editor_marks && rgba[..3] != [255; 3]);
+        let probe = probe.filter(|_| self.editor_reference != 0 || rgba[..3] != [0; 3]);
+        let neutral = if self.neutral_editor_marks { Some(self.editor_reference) } else { probe };
+        // Black is neutral for these blends only where a backdrop exists. Omitting the mark
+        // also avoids inventing ink coverage where the backdrop is transparent.
+        let alpha = if self.neutral_editor_marks && neutral == Some(0) { 0 } else { rgba[3] };
+        self.ink.fixed(neutral.map_or(rgba, |value| [value, value, value, alpha]))
+    }
+
+    pub(crate) fn track_blended_editor_mark(&self, drawn: bool) {
+        if drawn
+            && self.blending_editor_marks
+            && let Some(marks) = self.blended_editor_marks
+        {
+            marks.set(true);
+        }
+    }
+
+    /// Find source paints in the active instance before falling back to shared definitions.
+    pub(crate) fn unseparated_node(&self, id: crate::NodeId) -> Option<&Node> {
+        use std::ops::ControlFlow;
+        fn find(root: &Node, id: crate::NodeId) -> Option<&Node> {
+            match root.try_walk(&mut |node| {
+                if node.id == id { ControlFlow::Break(node) } else { ControlFlow::Continue(()) }
+            }) {
+                ControlFlow::Break(node) => Some(node),
+                ControlFlow::Continue(()) => None,
+            }
+        }
+        if let Some(node) = self.unseparated_art.and_then(|root| find(root, id)) {
+            return Some(node);
+        }
+        let doc = self.unseparated?;
+        if let Some(node) = doc.node(id) {
+            return Some(node);
+        }
+        doc.symbols.iter().map(|s| &*s.art).chain(doc.patterns.iter().flat_map(|p| p.art.iter().map(|a| &**a))).find_map(|root| find(root, id))
+    }
+
+    /// Hash the hidden objects once for the options a frame draws with.
+    pub(crate) fn hidden_inputs(opts: &RenderOptions) -> u64 {
+        let mut hidden: Vec<_> = opts.hidden.iter().collect();
+        hidden.sort_unstable();
+        let mut h = DefaultHasher::new();
+        hidden.hash(&mut h);
+        h.finish()
+    }
+
+    pub(crate) fn reject_patch(&self) -> bool {
+        self.patch.is_some_and(|hit| {
+            hit.set(true);
+            true
+        })
+    }
+
+    pub(crate) fn patch_rejected(&self) -> bool {
+        self.patch.is_some_and(std::cell::Cell::get)
+    }
+
     /// Text space → device pixels when type is snapped to the pixel grid (Type anti-aliasing).
     pub(crate) fn text_snap(&self, t: &TextObject) -> Option<Affine> {
         (self.opts.anti_alias == AntiAlias::Type).then(|| self.view * t.xf)

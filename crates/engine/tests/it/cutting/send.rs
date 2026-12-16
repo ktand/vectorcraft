@@ -24,14 +24,24 @@ fn status(s: &mut Session) -> Value {
     s.execute("cutting.status", &json!({})).unwrap()
 }
 
-/// The status once the send has stopped.
-fn finished(s: &mut Session) -> Value {
-    for _ in 0..1000 {
-        if !status(s)["sending"].as_bool().unwrap() {
-            break;
-        }
+/// Waits until the status is as `reached` says, and fails when it never is.
+fn until(s: &mut Session, reached: impl Fn(&Value) -> bool) {
+    let mut looked = 0;
+    while !reached(&status(s)) {
+        looked += 1;
+        assert!(looked < 1000, "not reached: {}", status(s));
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+/// Whether a status says the send has stopped.
+fn stopped(st: &Value) -> bool {
+    st["sending"].as_bool() == Some(false)
+}
+
+/// The status once the send has stopped.
+fn finished(s: &mut Session) -> Value {
+    until(s, stopped);
     status(s)
 }
 
@@ -111,12 +121,7 @@ fn sends_and_says_why(s: &mut Session) {
     let r = s.execute("cutting.send", &json!({})).unwrap();
     assert_eq!((r["device"].clone(), r["model"].clone()), (json!("usb-cameo"), json!("Cameo 4")));
     assert!(r["chunks"].as_u64().unwrap() >= 1);
-    for _ in 0..500 {
-        if !status(s)["sending"].as_bool().unwrap() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    until(s, stopped);
     let st = status(s);
     assert_eq!((st["outcome"].clone(), st["device"].clone()), (json!("done"), json!("Silhouette CAMEO 4")));
     assert_eq!(st["chunksSent"], st["chunks"]);
@@ -129,12 +134,7 @@ fn sends_and_says_why(s: &mut Session) {
     let unloaded = MemoryTransport::answering(b"2\x03");
     registry::install(Some(Arc::new(FakeCameo(unloaded))));
     s.execute("cutting.send", &json!({"device": "usb-cameo"})).unwrap();
-    for _ in 0..500 {
-        if !status(s)["sending"].as_bool().unwrap() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    until(s, stopped);
     assert_eq!(status(s)["outcome"], json!("load the mat into the cutter first"));
     assert!(s.execute("cutting.send", &json!({"device": "usb-other"})).unwrap_err().to_string().contains("no cutter \"usb-other\""));
 }
@@ -148,21 +148,11 @@ fn pauses_between_groups(s: &mut Session) {
     registry::install(Some(Arc::new(FakeCameo(grouped.clone()))));
     assert_eq!(s.execute("cutting.continue", &json!({})).unwrap()["continued"], json!(false), "nothing waiting yet");
     s.execute("cutting.send", &json!({})).unwrap();
-    for _ in 0..500 {
-        if !status(s)["waitingFor"].is_null() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    until(s, |st| !st["waitingFor"].is_null());
     let st = status(s);
     assert_eq!((st["waitingFor"].clone(), st["sending"].clone()), (json!("Gold"), json!(true)));
     assert_eq!(s.execute("cutting.continue", &json!({})).unwrap()["continued"], json!(true));
-    for _ in 0..500 {
-        if !status(s)["sending"].as_bool().unwrap() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    until(s, stopped);
     let st = status(s);
     assert_eq!((st["outcome"].clone(), st["waitingFor"].clone()), (json!("done"), Value::Null));
     assert!(grouped.written().ends_with(b"SO0"));

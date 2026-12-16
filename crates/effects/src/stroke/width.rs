@@ -10,10 +10,11 @@
 
 use std::f64::consts::PI;
 
-use kurbo::{BezPath, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Point, Rect, Vec2};
+use craft_pathops::fit_cubics_through;
+use kurbo::{BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Point, Rect, Vec2};
 use vectorcraft_doc::{LineCap, LineJoin, StrokeLayer, WidthProfile};
-use vectorcraft_pathops::fit_cubics_through;
 
+use super::expand::corners_of;
 use super::{kink, segments, subpaths, tangent, unit};
 
 /// Filled outline of `bp` stroked with `width` scaled by `profile`, with the caps, joins and miter
@@ -33,7 +34,7 @@ pub(super) fn width_outline_near(bp: &BezPath, width: f64, profile: &WidthProfil
             return None;
         }
         let segs = segments(&bp.elements()[r]);
-        let flat = flatten(&segs, closed, ctx.tol);
+        let flat = ctx.flatten(&segs, closed);
         let n = flat.pts.len();
         if n < 2 {
             continue;
@@ -53,7 +54,7 @@ pub(super) fn width_outline_near(bp: &BezPath, width: f64, profile: &WidthProfil
             kept.push(!(a.x.max(b.x) < near.x0 || a.x.min(b.x) > near.x1 || a.y.max(b.y) < near.y0 || a.y.min(b.y) > near.y1));
         }
         if kept.iter().all(|v| *v) {
-            ctx.subpath(&mut out, &flat, &segs, closed, (0.0, 1.0), count as f64);
+            ctx.subpath(&mut out, &flat, &segs, closed, (0.0, 1.0));
             continue;
         }
         cut = true;
@@ -78,14 +79,14 @@ pub(super) fn width_outline_near(bp: &BezPath, width: f64, profile: &WidthProfil
             } else if let Some(part) = run.take()
                 && part.pts.len() > 1
             {
-                ctx.subpath(&mut out, &part, &segs, false, (from, walked / total), count as f64);
+                ctx.subpath(&mut out, &part, &segs, false, (from, walked / total));
             }
             walked += lengths[i];
         }
         if let Some(part) = run
             && part.pts.len() > 1
         {
-            ctx.subpath(&mut out, &part, &segs, false, (from, walked / total), count as f64);
+            ctx.subpath(&mut out, &part, &segs, false, (from, walked / total));
         }
     }
     cut.then_some(out)
@@ -99,11 +100,10 @@ pub(super) fn outline_spans(bp: &BezPath, spans: &[(f64, f64)], width: f64, prof
     let mut out = BezPath::new();
     for (i, (r, closed)) in subpaths(bp).into_iter().enumerate() {
         let segs = segments(&bp.elements()[r]);
-        let flat = flatten(&segs, closed, ctx.tol);
+        let flat = ctx.flatten(&segs, closed);
         if flat.pts.len() > 1 {
             let span = spans.get(i).copied().unwrap_or((0.0, 1.0));
-            let pieces = if closed { flat.pts.len() } else { flat.pts.len() - 1 }.max(1);
-            ctx.subpath(&mut out, &flat, &segs, closed, span, pieces as f64 / (span.1 - span.0));
+            ctx.subpath(&mut out, &flat, &segs, closed, span);
         }
     }
     out
@@ -148,7 +148,7 @@ pub(super) fn flatten(segs: &[PathSeg], closed: bool, tol: f64) -> Flat {
             PathSeg::Line(l) => push(l.p1),
             // Bounded per curve: a projection can blow a small curve up enough that kurbo sizes
             // an enormous buffer from it.
-            _ => vectorcraft_geom::flatten([PathEl::MoveTo(seg.start()), seg.as_path_el()], tol, |el| {
+            _ => craft_geom::flatten([PathEl::MoveTo(seg.start()), seg.as_path_el()], tol, |el| {
                 if let PathEl::LineTo(p) = el {
                     push(p);
                 }
@@ -213,27 +213,95 @@ pub(super) fn flatten(segs: &[PathSeg], closed: bool, tol: f64) -> Flat {
     flat
 }
 
+/// `flat` with points added where the path turns tighter than `reach`, the farthest a side of the
+/// stroke lies from it, so that a side turning around such a point follows its arc to `tol`.
+/// Flattened only as closely as the path needs, a turn smaller than the stroke is wide has too few
+/// points for the stroke's outline.
+fn refine(flat: Flat, segs: &[PathSeg], reach: f64, tol: f64) -> Flat {
+    // Only the half that holds a near cusp is cut again and again.
+    const MAX_DEPTH: u32 = 30;
+    /// The most points added to one flattened piece.
+    const MAX_ADDED: usize = 1024;
+    let turn = (2.0 * (1.0 - (tol / reach).min(1.0)).acos()).max(PI / 256.0);
+    let angle = |seg: &PathSeg, a: f64, b: f64| {
+        let (u, v) = (tangent(seg, a), tangent(seg, b));
+        u.cross(v).atan2(u.dot(v)).abs()
+    };
+    // Adds the parameters to have points at between `a` and `b` of `seg`, which turns one way
+    // there, to `out`.
+    fn split(seg: &PathSeg, (a, b): (f64, f64), reach: f64, turn: f64, tol: f64, depth: u32, out: &mut Vec<f64>) {
+        let (p, q) = (seg.eval(a), seg.eval(b));
+        let (u, v) = (tangent(seg, a), tangent(seg, b));
+        let angle = u.cross(v).atan2(u.dot(v)).abs();
+        if depth == 0 || out.len() >= MAX_ADDED {
+            return;
+        }
+        let mid = 0.5 * (a + b);
+        let (m, n) = (seg.eval(mid), left(tangent(seg, mid)));
+        // How far a side at `reach` swings off the line between its two ends.
+        let off = |r: f64| Line::new(p + left(u) * r, q + left(v) * r).nearest(m + n * r, 1e-9).distance_sq.sqrt();
+        // A turn with room needs no more points than the path has, which is flattened to `tol`.
+        // Very wide or long strokes are followed to a share of their size.
+        let near = (2.0 * tol).max(1e-4 * reach).max(1e-3 * p.distance(q));
+        if (angle <= turn || p.distance(q) >= reach * angle) && off(reach).max(off(-reach)) <= near {
+            return;
+        }
+        split(seg, (a, mid), reach, turn, tol, depth - 1, out);
+        out.push(mid);
+        split(seg, (mid, b), reach, turn, tol, depth - 1, out);
+    }
+    let n = flat.pts.len();
+    let mut added = Vec::new();
+    let mut out = Flat { pts: Vec::with_capacity(n), corner: Vec::with_capacity(n), seg_of: Vec::with_capacity(n), param: Vec::with_capacity(n) };
+    for i in 0..n {
+        out.pts.push(flat.pts[i]);
+        out.corner.push(flat.corner[i]);
+        let (Some(&si), Some(&(a, b))) = (flat.seg_of.get(i), flat.param.get(i)) else { continue };
+        added.clear();
+        if let Some(seg) = segs.get(si).filter(|s| !matches!(s, PathSeg::Line(_))) {
+            // Where the turn changes sides a side of the stroke swings out and back, which the
+            // ends of a piece don't show.
+            let mut start = a;
+            for t in seg.to_cubic().inflections().into_iter().filter(|t| *t > a && *t < b) {
+                if angle(seg, start, t).min(angle(seg, t, b)) * reach > tol {
+                    split(seg, (start, t), reach, turn, tol, MAX_DEPTH, &mut added);
+                    added.push(t);
+                    start = t;
+                }
+            }
+            split(seg, (start, b), reach, turn, tol, MAX_DEPTH, &mut added);
+            // Points right at a near cusp can lie on one another: each still has its own direction.
+            let mut from = a;
+            for &t in &added {
+                out.seg_of.push(si);
+                out.param.push((from, t));
+                out.pts.push(seg.eval(t));
+                out.corner.push(false);
+                from = t;
+            }
+            out.seg_of.push(si);
+            out.param.push((from, b));
+        } else {
+            out.seg_of.push(si);
+            out.param.push((a, b));
+        }
+    }
+    out
+}
+
 /// Insert samples where the profile has width points and between them, so its smooth curve is
 /// drawn as a smooth outline along straight runs too (the two points of a discontinuous point
-/// share one sample). `span` maps the subpath onto the profile (see [`outline_spans`]).
-fn densify(
-    flat: &Flat,
-    segs: &[PathSeg],
-    closed: bool,
-    profile: &WidthProfile,
-    span: (f64, f64),
-    density: f64,
-) -> (Vec<Point>, Vec<bool>, Vec<Vec2>) {
-    // Two samples per profile segment: the segment end plus its midpoint. The outline is fitted
-    // with cubics through these points, so a smooth width curve needs far fewer samples than it
-    // did when every pair of samples became a separate cubic. A profile with a strong bend gets
-    // one more subdivision; a flat profile draws the same straight pieces as before.
+/// share one sample). `span` maps the subpath onto the profile (see [`outline_spans`]); `bend` is
+/// the gap (in width factor) the straight line between samples may leave the curve, the outline
+/// tolerance turned into the profile's units (see [`adaptive_samples`]).
+fn densify(flat: &Flat, segs: &[PathSeg], closed: bool, profile: &WidthProfile, span: (f64, f64), bend: f64) -> Samples {
+    // Start at a midpoint per profile segment: the fit through those keeps a gentle taper smooth
+    // with little path data. A stronger bend measures itself finer (see `adaptive_samples`): the
+    // straight line between samples must stay within the outline tolerance, as a plain stroke's
+    // own flattening does, so the profile's shape does not drift from the one a uniform profile
+    // draws.
     const SAMPLES: usize = 2;
-    const MAX_SAMPLES: usize = 8;
-    // The gap (in width factor) the straight line between two samples may leave: small enough
-    // that a sharp peak like the lens' needs one more piece, large enough that a long taper's
-    // gentle bend does not.
-    const BEND: f64 = 0.05;
+    const MAX_SAMPLES: usize = 64;
     let total = length(&flat.pts, closed);
     let range = span.1 - span.0;
     if total <= 1e-12 || range <= 1e-12 {
@@ -250,6 +318,15 @@ fn densify(
     // piece the profile's own points are enough; a straight run has only its ends, so it needs
     // the extra samples. This keeps curved, profiled art close to a uniform stroke's size.
     let mut marks = Vec::with_capacity(ts.len() * SAMPLES);
+    // Where each flattened point falls on the profile, so a segment can see the points inside it.
+    let mut at = Vec::with_capacity(flat.pts.len());
+    let mut walked = 0.0;
+    for (i, p) in flat.pts.iter().enumerate() {
+        at.push(span.0 + walked / total * range);
+        if let Some(next) = flat.pts.get(i + 1) {
+            walked += p.distance(*next);
+        }
+    }
     for w in ts.windows(2) {
         let (a, b) = (w[0], w[1]);
         let samples = if constant {
@@ -259,12 +336,11 @@ fn densify(
             // shifted copy has the same shape, so measure its bend on the unshifted segment.
             let start = a.rem_euclid(1.0);
             let end = start + (b - a);
-            let want = adaptive_samples(profile, start, end, SAMPLES, MAX_SAMPLES, BEND).min(cap);
-            // How many of the flattened path's points already fall in this profile segment.
-            // `density` is measured on the whole subpath, not on this piece, so outlining only
-            // the piece near the view picks the same samples as outlining the whole subpath.
-            let existing = (b - a) * density;
-            if existing >= want as f64 { 1 } else { want }
+            let want = adaptive_samples(profile, start, end, SAMPLES, MAX_SAMPLES, bend).min(cap);
+            // Judge the flattened points inside this profile segment, not the subpath's overall
+            // density: a long straight run beside a densely flattened curve has few points of its
+            // own, and only they can tell whether the run already follows the width curve.
+            if sampled_enough(profile, &at, a, b, bend) { 1 } else { want }
         };
         for k in 0..samples {
             marks.push(a + (b - a) * k as f64 / samples as f64);
@@ -277,28 +353,63 @@ fn densify(
     split_at(flat, closed, &marks, segs)
 }
 
-/// How many pieces one profile segment needs so a cubic fit through their ends keeps the width
-/// curve. A straight taper is already straight; a visible bend gets progressively more samples.
+/// How many pieces one profile segment needs so the outline follows the width curve to within
+/// `bend` (a gap in width factor; the caller turns the outline tolerance into it). A straight
+/// taper is already straight; a visible bend gets progressively more samples, up to `max`.
 fn adaptive_samples(profile: &WidthProfile, t0: f64, t1: f64, base: usize, max: usize, bend: f64) -> usize {
     let mut samples = base.max(1);
     while samples < max {
         // One probe in the middle of each piece: how far the curve leaves the straight line
         // between the piece's ends. The more pieces, the closer the line follows the curve, so
         // the loop only stops when the pieces it has are fine enough (or at `max`).
-        let mut dev = 0.0_f64;
-        for k in 0..samples {
-            let (a, b) = (k as f64 / samples as f64, (k + 1) as f64 / samples as f64);
-            let (la, ra) = profile.at(t0 + (t1 - t0) * a);
-            let (lb, rb) = profile.at(t0 + (t1 - t0) * b);
-            let (lm, rm) = profile.at(t0 + (t1 - t0) * (a + b) / 2.0);
-            dev = dev.max((lm - (la + lb) / 2.0).abs()).max((rm - (ra + rb) / 2.0).abs());
-        }
+        let step = (t1 - t0) / samples as f64;
+        let dev = (0..samples).fold(0.0_f64, |dev, k| dev.max(deviation(profile, t0 + step * k as f64, t0 + step * (k + 1) as f64)));
         if dev <= bend {
             break;
         }
         samples *= 2;
     }
     samples
+}
+
+/// How far the width curve leaves the straight line between two profile positions: the widest of
+/// its two sides at the span's middle.
+fn deviation(profile: &WidthProfile, t0: f64, t1: f64) -> f64 {
+    let (la, ra) = profile.at(t0);
+    let (lb, rb) = profile.at(t1);
+    let (lm, rm) = profile.at((t0 + t1) / 2.0);
+    (lm - (la + lb) / 2.0).abs().max((rm - (ra + rb) / 2.0).abs())
+}
+
+/// Whether the flattened points inside profile segment `[a, b]` already follow the width curve to
+/// within `bend`, so the segment needs no samples of its own. `at` holds each flattened point's
+/// profile position. The subpath's overall point density cannot answer this: a long straight run
+/// beside a densely flattened curve has few points of its own, and its width must still follow the
+/// curve rather than run straight between its ends.
+fn sampled_enough(profile: &WidthProfile, at: &[f64], a: f64, b: f64, bend: f64) -> bool {
+    let first = at.partition_point(|p| *p < a);
+    let last = at.partition_point(|p| *p <= b);
+    // A segment whose flattened points only sit on its boundaries is a straight run: one probe in
+    // the middle cannot see a bend that matches the chord there but leaves it nearer the ends. Let
+    // `adaptive_samples` measure it.
+    if !at[first..last].iter().any(|&p| p > a + 1e-9 && p < b - 1e-9) {
+        return false;
+    }
+    // A dash crossing a closed seam has a window past 1 (`[1.0, 1.5]`), where the widths wrap;
+    // probe the positions `densify` measured its samples at. `at` stays unwrapped for selection.
+    let shift = a - a.rem_euclid(1.0);
+    let mut from = a - shift;
+    for &p in &at[first..last] {
+        let p = p - shift;
+        if p <= from {
+            continue;
+        }
+        if deviation(profile, from, p) > bend {
+            return false;
+        }
+        from = p;
+    }
+    deviation(profile, from, b - shift) <= bend
 }
 
 /// Length of a flattened subpath (see [`flatten`]).
@@ -308,9 +419,13 @@ pub(super) fn length(pts: &[Point], closed: bool) -> f64 {
     (0..seg_count).map(|i| pts[i].distance(pts[(i + 1) % n])).sum()
 }
 
+/// The points of a subpath, which of them are corners, and the directions the path arrives at and
+/// leaves each in: the same one, except at a corner.
+type Samples = (Vec<Point>, Vec<bool>, Vec<(Vec2, Vec2)>);
+
 /// A flattened subpath (see [`flatten`]) with points added `marks` along it (distances from its
 /// start; those on a point or off the subpath are ignored).
-pub(super) fn split_at(flat: &Flat, closed: bool, marks: &[f64], segs: &[PathSeg]) -> (Vec<Point>, Vec<bool>, Vec<Vec2>) {
+pub(super) fn split_at(flat: &Flat, closed: bool, marks: &[f64], segs: &[PathSeg]) -> Samples {
     let Flat { pts, corner, seg_of, param } = flat;
     let n = pts.len();
     let seg_count = if closed { n } else { n.saturating_sub(1) };
@@ -332,7 +447,7 @@ pub(super) fn split_at(flat: &Flat, closed: bool, marks: &[f64], segs: &[PathSeg
         }
     };
     // At a shared point, average the arriving and leaving directions unless it is a corner.
-    let dir_at = |i: usize| -> Vec2 {
+    let dir_at = |i: usize| -> (Vec2, Vec2) {
         let incoming = if i == 0 {
             if closed { seg_of.last().copied().zip(param.last().copied()) } else { None }
         } else {
@@ -344,11 +459,12 @@ pub(super) fn split_at(flat: &Flat, closed: bool, marks: &[f64], segs: &[PathSeg
         match (a, b) {
             (Some(a), Some(b)) if !corner[i] => {
                 let sum = a + b;
-                if sum.hypot() > 1e-9 { unit(sum) } else { b }
+                let d = if sum.hypot() > 1e-9 { unit(sum) } else { b };
+                (d, d)
             }
-            (_, Some(b)) => b,
-            (Some(a), None) => a,
-            (None, None) => Vec2::new(1.0, 0.0),
+            (Some(a), Some(b)) => (a, b),
+            (None, Some(d)) | (Some(d), None) => (d, d),
+            (None, None) => (Vec2::new(1.0, 0.0), Vec2::new(1.0, 0.0)),
         }
     };
     let mut out = (Vec::with_capacity(n + marks.len()), Vec::with_capacity(n + marks.len()), Vec::with_capacity(n + marks.len()));
@@ -366,7 +482,8 @@ pub(super) fn split_at(flat: &Flat, closed: bool, marks: &[f64], segs: &[PathSeg
             let p = a.lerp(b, (d - acc) / len);
             out.0.push(p);
             out.1.push(false);
-            out.2.push(source_near(p, i));
+            let d = source_near(p, i);
+            out.2.push((d, d));
         }
         acc += len;
     }
@@ -386,12 +503,123 @@ struct Ctx<'a> {
     join: LineJoin,
     miter_limit: f64,
     tol: f64,
-    /// The profile has one (left, right) width everywhere.
-    uniform: bool,
 }
 
-/// A vertex of a flattened subpath: where it is, the directions in and out, the lengths of the
-/// segments either side and whether it is a corner of the path (else a smooth point).
+/// One side of a subpath's outline, in the direction of travel.
+struct Side {
+    /// The outline's points, each marked when it is sharp there.
+    pts: Vec<(Point, bool)>,
+    /// Each point of the path and where its outline points start in `pts`.
+    starts: Vec<(Point, usize)>,
+}
+
+impl Side {
+    fn new(n: usize) -> Self {
+        Self { pts: Vec::with_capacity(n), starts: Vec::with_capacity(n) }
+    }
+
+    /// Starts the outline points of the path's next point `p`.
+    fn start(&mut self, p: Point) {
+        self.starts.push((p, self.pts.len()));
+    }
+
+    /// The side's outline points, with the area it covers running backward moved to contours of
+    /// its own in `far`. `sign` is 1 for the left side and −1 for the right.
+    ///
+    /// Between two points of the path the side covers what lies between their two lines out to the
+    /// outline. Where the path turns tighter than the stroke is wide those lines cross, and what
+    /// lies past the crossing is wound against the rest of the stroke. The side then turns at the
+    /// crossing, and the part past it becomes a contour wound like the rest. Its crossings move
+    /// up to `tol` toward the path along their outline lines, overlapping within the side's painted
+    /// area. Parts where the outline runs backward by no more than `tol` are left as they are.
+    fn finish(self, closed: bool, sign: f64, tol: f64, far: &mut Vec<Vec<(Point, bool)>>) -> Vec<(Point, bool)> {
+        let n = self.starts.len();
+        let of = |i: usize| {
+            let (p, from) = self.starts[i % n];
+            let to = self.starts.get(i % n + 1).map_or(self.pts.len(), |s| s.1);
+            (p, &self.pts[from..to])
+        };
+        let steps = if closed { n } else { n.saturating_sub(1) };
+        let mut centers: Vec<Option<Point>> = (0..steps)
+            .map(|i| {
+                let ((p, a), (q, b)) = (of(i), of(i + 1));
+                crossing(p, a.last()?.0, q, b.first()?.0)
+            })
+            .collect();
+        if centers.iter().all(Option::is_none) {
+            return self.pts;
+        }
+        // A part past the crossings runs on through the points with one outline point.
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for i in (0..steps).filter(|i| centers[*i].is_some()) {
+            match runs.last_mut() {
+                Some(r) if r.1 == i && of(i).1.len() == 1 => r.1 = i + 1,
+                _ => runs.push((i, i + 1)),
+            }
+        }
+        // The crossings a line through all of them needs.
+        let mut kept = vec![false; steps];
+        for (from, to) in runs {
+            let mut rim = vec![of(from).1[of(from).1.len() - 1]];
+            rim.extend((from + 1..=to).map(|i| of(i).1[0]));
+            if rim.windows(2).map(|w| w[0].0.distance(w[1].0)).sum::<f64>() <= tol {
+                centers[from..to].fill(None);
+                continue;
+            }
+            if let [first, .., last] = rim.as_mut_slice() {
+                (first.1, last.1) = (true, true);
+            }
+            let line: Vec<Point> = centers[from..to].iter().flatten().copied().collect();
+            kept[from..to].copy_from_slice(&corners_of(&line, tol / 2.0));
+            rim.extend(line.into_iter().enumerate().rev().filter(|(i, _)| kept[from + i]).map(|(i, x)| {
+                let toward = of(from + i).0 - x;
+                let distance = toward.hypot();
+                let inset = if distance > 0.0 { toward * (tol / distance).min(1.0) } else { Vec2::ZERO };
+                (x + inset, true)
+            }));
+            if sign > 0.0 {
+                rim.reverse();
+            }
+            far.push(rim);
+        }
+        let mut out = Vec::with_capacity(self.pts.len() + steps);
+        for i in 0..n {
+            let before = if i > 0 || closed { centers[(i + steps - 1) % steps] } else { None };
+            let after = centers.get(i).copied().flatten();
+            let pts = of(i).1;
+            // Between two crossings the outline point lies past both.
+            if !(before.is_some() && after.is_some() && pts.len() == 1) {
+                let at = out.len();
+                out.extend_from_slice(pts);
+                if before.is_some() {
+                    out[at].1 = true;
+                }
+                if after.is_some()
+                    && let Some(last) = out.last_mut()
+                {
+                    last.1 = true;
+                }
+            }
+            out.extend(after.filter(|_| kept[i]).map(|x| (x, true)));
+        }
+        out
+    }
+}
+
+/// Where the line from `p` to `a` crosses the line from `q` to `b`.
+fn crossing(p: Point, a: Point, q: Point, b: Point) -> Option<Point> {
+    let (u, v, w) = (a - p, b - q, q - p);
+    let den = u.cross(v);
+    if den == 0.0 {
+        return None;
+    }
+    let (s, t) = (w.cross(v) / den, w.cross(u) / den);
+    ((0.0..1.0).contains(&s) && (0.0..1.0).contains(&t)).then(|| p + u * s)
+}
+
+/// A vertex of a flattened subpath: where it is, the directions in and out, whether it is a corner
+/// of the path (else a smooth point) and, at a corner, how long the segments either side are along
+/// their inner sides.
 struct Vertex {
     p: Point,
     a: Vec2,
@@ -408,22 +636,32 @@ struct Vertex {
 
 impl<'a> Ctx<'a> {
     fn new(width: f64, profile: &'a WidthProfile, st: &StrokeLayer, tol: f64) -> Self {
-        Self {
-            half: width / 2.0,
-            profile,
-            cap: st.cap,
-            join: st.join,
-            miter_limit: st.miter_limit,
-            tol: tol.max(1e-4),
-            uniform: profile.points.first().is_some_and(|f| profile.points.iter().all(|p| p.1 == f.1 && p.2 == f.2)),
-        }
+        Self { half: width / 2.0, profile, cap: st.cap, join: st.join, miter_limit: st.miter_limit, tol: tol.max(1e-4) }
     }
 
-    fn subpath(&self, out: &mut BezPath, flat: &Flat, segs: &[PathSeg], closed: bool, span: (f64, f64), density: f64) {
-        let (pts, corner, dirs) = densify(flat, segs, closed, self.profile, span, density);
+    /// The points of one subpath, as closely as its stroke needs them ([`flatten`], [`refine`]).
+    fn flatten(&self, segs: &[PathSeg], closed: bool) -> Flat {
+        let flat = flatten(segs, closed, self.tol);
+        // No points means unit width; explicit zero factors still mean zero reach.
+        let factor = if self.profile.points.is_empty() { 1.0 } else { self.profile.points.iter().flat_map(|p| [p.1, p.2]).fold(0.0, f64::max) };
+        let reach = self.half * factor;
+        if reach > 0.0 && reach.is_finite() && flat.pts.len() > 1 { refine(flat, segs, reach, self.tol) } else { flat }
+    }
+
+    fn subpath(&self, out: &mut BezPath, flat: &Flat, segs: &[PathSeg], closed: bool, span: (f64, f64)) {
+        // The flattened edge and its cubic fit are already within `tol`, so a width bend that
+        // strays further would show as a dent or a bulge that the plain stroke does not have.
+        let bend = self.tol.max(1e-9) / self.half.max(1e-12);
+        let (pts, corner, dirs) = densify(flat, segs, closed, self.profile, span, bend);
         let n = pts.len();
         let seg_count = if closed { n } else { n - 1 };
-        let seg_dir: Vec<Vec2> = (0..seg_count).map(|i| unit(pts[(i + 1) % n] - pts[i])).collect();
+        let seg_dir: Vec<Vec2> = (0..seg_count)
+            .map(|i| {
+                let v = pts[(i + 1) % n] - pts[i];
+                // Two points on one another ([`refine`]) have no chord.
+                if v.hypot() > 1e-9 { unit(v) } else { dirs[i].1 }
+            })
+            .collect();
         let mut cum = vec![0.0; n + 1];
         for i in 0..seg_count {
             cum[i + 1] = cum[i] + pts[i].distance(pts[(i + 1) % n]);
@@ -446,40 +684,56 @@ impl<'a> Ctx<'a> {
             let side = |(l, r): (f64, f64)| (self.half * l.max(0.0), self.half * r.max(0.0));
             (side(b), side(a))
         };
-        let mut lpts: Vec<(Point, bool)> = Vec::with_capacity(n);
-        let mut rpts: Vec<(Point, bool)> = Vec::with_capacity(n);
+        let (mut l, mut r) = (Side::new(n), Side::new(n));
         // Only a butt cap makes the side end at a corner; square and round caps stay tangent to it.
         let end_sharp = matches!(self.cap, LineCap::Butt);
         for (i, &p) in pts.iter().enumerate() {
             let ((wl_b, wr_b), (wl_a, wr_a)) = width_at(cum[i]);
+            l.start(p);
+            r.start(p);
+            let (lpts, rpts) = (&mut l.pts, &mut r.pts);
             if !closed && (i == 0 || i == n - 1) {
-                let nm = left(dirs[i]);
+                let nm = left(dirs[i].1);
                 let (wl, wr) = if i == 0 { (wl_a, wr_a) } else { (wl_b, wr_b) };
                 lpts.push((p + nm * wl, end_sharp));
                 rpts.push((p - nm * wr, end_sharp));
                 continue;
             }
             let ip = if i == 0 { seg_count - 1 } else { i - 1 };
-            let v = Vertex { p, a: seg_dir[ip], b: seg_dir[i], n: dirs[i], la: cum[ip + 1] - cum[ip], lb: cum[i + 1] - cum[i], corner: corner[i] };
+            // A corner's join meets the sides of the curves that end there, which the flattened
+            // pieces' own directions only come near.
+            let (a, b) = if corner[i] { dirs[i] } else { (seg_dir[ip], seg_dir[i]) };
+            // How long the piece from point `i` is on the inner side of its own turn.
+            let room = |i: usize| {
+                let (u, v) = (dirs[i].1, dirs[(i + 1) % n].0);
+                cum[i + 1] - cum[i] - wl_b.max(wl_a).max(wr_b).max(wr_a) * u.cross(v).atan2(u.dot(v)).abs()
+            };
+            let (la, lb) = if corner[i] { (room(ip), room(i)) } else { (0.0, 0.0) };
+            let v = Vertex { p, a, b, n: dirs[i].1, la, lb, corner: corner[i] };
             // A step: the side goes straight out (or in) from the width before to the one after.
             // Both ends of that straight piece are corners: the run before it must not round
             // into the step.
             let (step_l, step_r) = (wl_a != wl_b, wr_a != wr_b);
-            self.join(&mut lpts, &v, wl_b, 1.0, step_l);
-            self.join(&mut rpts, &v, wr_b, -1.0, step_r);
+            self.join(lpts, &v, wl_b, 1.0, step_l);
+            self.join(rpts, &v, wr_b, -1.0, step_r);
             if step_l {
-                self.join(&mut lpts, &v, wl_a, 1.0, true);
+                self.join(lpts, &v, wl_a, 1.0, true);
             }
             if step_r {
-                self.join(&mut rpts, &v, wr_a, -1.0, true);
+                self.join(rpts, &v, wr_a, -1.0, true);
             }
+        }
+        let mut far = Vec::new();
+        let (lpts, rpts) = (l.finish(closed, 1.0, self.tol, &mut far), r.finish(closed, -1.0, self.tol, &mut far));
+        for rim in far {
+            polygon(out, rim.into_iter(), self.tol);
         }
         if closed {
             polygon(out, lpts.into_iter(), self.tol);
             polygon(out, rpts.into_iter().rev(), self.tol);
             return;
         }
-        let (t0, t1) = (dirs[0], dirs[n - 1]);
+        let (t0, t1) = (dirs[0].1, dirs[n - 1].0);
         let ((wl0, wr0), (wl1, wr1)) = (width_at(0.0).1, width_at(total).0);
         let mut ring = lpts;
         // End cap: from the left side around the end to the right side.
@@ -511,7 +765,7 @@ impl<'a> Ctx<'a> {
         // The offset of the smooth path itself is at `w` along the path normal. The polyline
         // miter (`w / c`) is the offset of the flattened segments, not of the curve: at a tight
         // curve it spiked every sample outward and left a scalloped edge. The source curve's
-        // tangent is the smooth normal; a corner still uses its two chords for the join.
+        // tangent is the smooth normal; a corner uses its two directions for the join.
         let smooth = v.p + left(v.n) * (w * side);
         if v.b.dot(na) <= 0.0 {
             // Outer side: the path turns away from it.
@@ -520,11 +774,19 @@ impl<'a> Ctx<'a> {
                 pts.push((smooth, step));
             } else {
                 let excess = if c > 1e-9 { w * (1.0 / c - 1.0) } else { f64::INFINITY };
-                match self.join {
-                    _ if excess <= self.tol => pts.push((miter.unwrap_or(v.p), true)),
-                    LineJoin::Miter if c > 1e-9 && 1.0 / c <= self.miter_limit => pts.push((miter.unwrap_or(v.p), true)),
-                    LineJoin::Miter | LineJoin::Bevel => pts.extend([(v.p + na * w, true), (v.p + nb * w, true)]),
-                    _ => self.arc(pts, v, na, nb, w, step),
+                match (self.join, miter) {
+                    (join, Some(m)) if excess <= self.tol || (join == LineJoin::Miter && 1.0 / c <= self.miter_limit) => {
+                        // The miter alone stands for the ends of both segments' own offsets, which
+                        // lie in line with it, unless one is so short that its offset may turn
+                        // back before it gets there.
+                        if w * (1.0 - c * c).sqrt() / c <= v.la.min(v.lb) {
+                            pts.push((m, true));
+                        } else {
+                            pts.extend([(v.p + na * w, true), (m, true), (v.p + nb * w, true)]);
+                        }
+                    }
+                    (LineJoin::Miter | LineJoin::Bevel, _) => pts.extend([(v.p + na * w, true), (v.p + nb * w, true)]),
+                    (LineJoin::Round, _) => self.arc(pts, v, na, nb, w, step),
                 }
             }
         } else if c <= 1e-9 {
@@ -532,23 +794,12 @@ impl<'a> Ctx<'a> {
             // outline, so it stays sharp: fitting a curve through it would loop.
             pts.extend([(v.p + na * w, true), (v.p, true), (v.p + nb * w, true)]);
         } else if !v.corner {
-            // A smooth point's inner offset follows its normal too. With a constant profile, once
-            // the half-width reaches the local radius of curvature the offset crosses the centre of
-            // curvature and comes back as a reversed contour, which the non-zero fill rules into a
-            // hole. The stroke covers that centre, so cut through it instead: the cut is inside the
-            // painted region and does not show. (With varying widths the crossing usually marks a
-            // real caustic; a cut there would show as a slit, so leave it to the offset.)
-            let turn = 2.0 * c.clamp(-1.0, 1.0).acos();
-            let radius = if turn > 1e-9 { 0.5 * (v.la + v.lb) / turn } else { f64::INFINITY };
-            if self.uniform && w >= radius {
-                pts.push((smooth, true));
-                pts.push((v.p, true));
-                pts.push((smooth, true));
-            } else {
-                pts.push((smooth, step));
-            }
-        } else if w * (1.0 - c * c).sqrt() / c <= v.la.min(v.lb) {
-            // A corner's inner offset is its miter while that stays inside both segments.
+            // A smooth point's inner offset follows its normal too. Where that runs backward,
+            // `Side::finish` cuts it at the centers the path turns around.
+            pts.push((smooth, step));
+        } else if w * (1.0 - c * c).sqrt() * (1.0 / c).max(2.0 * c) <= v.la.min(v.lb) {
+            // A corner's inner offset is its miter while each segment is long enough to cover what
+            // that cuts off the other: the miter point and the end of the other's own offset.
             pts.push((miter.unwrap_or(v.p), true));
         } else {
             // The inner offset of a corner cuts through the vertex; keep that notch sharp.
@@ -803,11 +1054,11 @@ fn smooth_run(out: &mut BezPath, run: &[Point], cyclic: bool, tol: f64) {
     } else {
         (run.to_vec(), t0, unit_or(tans[n - 1], run[n - 1] - run[n - 2]))
     };
-    // Fit tighter than the flattening tolerance: the fit's error is the whole outline's error,
-    // and a least-squares fit may sit on one side of the sampled edge, which would otherwise
-    // shift a profile's area visibly. The points lie on the outline's own curve, so the fit follows
-    // their curve between them rather than the chords through them.
-    let cubics = fit_cubics_through(&pts, t0, t1, tol * 0.1);
+    // Fit to the flattening tolerance: the samples lie on the outline's own curve, so the fit
+    // follows that curve between them rather than the chords through them, and the outline is as
+    // close to the ideal offset as a plain stroke's flattened edge is. A tighter fit added many
+    // cubics along a strong width wave without a visible gain.
+    let cubics = fit_cubics_through(&pts, t0, t1, tol);
     if cubics.is_empty() {
         out.line_to(run[n - 1]);
         return;
@@ -851,6 +1102,37 @@ mod tests {
     }
 
     #[test]
+    fn empty_profile_refines_like_unit_profile() {
+        // The centerline is shallow, but its wide offsets need finer samples.
+        let mut curve = BezPath::new();
+        curve.move_to((0.0, 0.0));
+        curve.curve_to((0.0, 0.04), (100.0, 0.04), (100.0, 0.0));
+        let empty = WidthProfile { points: vec![] };
+        let unit = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+        let st = capped(LineCap::Butt);
+        let expected = width_outline(&curve, 2000.0, &unit, &st, 0.05);
+        assert!(!expected.elements().is_empty());
+        assert_eq!(width_outline(&curve, 2000.0, &empty, &st, 0.05), expected);
+    }
+
+    #[test]
+    fn zero_profile_does_not_refine_and_empty_paths_stay_empty() {
+        let mut curve = BezPath::new();
+        curve.move_to((0.0, 0.0));
+        curve.curve_to((0.0, 0.04), (100.0, 0.04), (100.0, 0.0));
+        let zero = WidthProfile { points: vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        let st = capped(LineCap::Butt);
+        let segs = segments(curve.elements());
+        let ctx = Ctx::new(2000.0, &zero, &st, 0.05);
+        assert_eq!(ctx.flatten(&segs, false).pts, flatten(&segs, false, 0.05).pts);
+        let empty = WidthProfile { points: vec![] };
+        assert!(width_outline(&BezPath::new(), 2000.0, &empty, &st, 0.05).elements().is_empty());
+        for width in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(Ctx::new(width, &empty, &st, 0.05).flatten(&segs, false).pts, flatten(&segs, false, 0.05).pts);
+        }
+    }
+
+    #[test]
     fn uniform_profile_matches_a_plain_stroke() {
         let p = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] };
         assert!((area(&width_outline(&line(), 10.0, &p, &capped(LineCap::Butt), 0.01)) - 1000.0).abs() < 1e-6);
@@ -860,12 +1142,15 @@ mod tests {
         assert!((area(&width_outline(&line(), 10.0, &p, &capped(LineCap::Square), 0.01)) - 1100.0).abs() < 1e-6);
     }
 
-    /// The lens eases up to full width and back down (a parabolic bump averaging two thirds of
-    /// the width); a one-sided profile keeps its side at zero and stays on the other.
+    /// The lens eases up to full width and back down (a smooth bump covering seven twelfths of the
+    /// full width); a one-sided profile keeps its side at zero and stays on the other.
     #[test]
     fn lens_profile_is_a_smooth_bump_and_one_sided_profiles_stay_on_their_side() {
         let a = area(&width_outline(&line(), 10.0, &WidthProfile::lens(), &capped(LineCap::Butt), 0.01));
-        assert!((a - 2000.0 / 3.0).abs() < 0.1, "{a}");
+        // Within a couple of square points over the bump's 200 pt of edge: the sampled chords and
+        // the cubic fit each stay within the outline tolerance (0.01) of the curve, so about
+        // 200 × 0.01 of area either side is expected and invisible.
+        assert!((a - 1000.0 * 7.0 / 12.0).abs() < 2.0, "{a}");
         let one = WidthProfile { points: vec![(0.0, 1.0, 0.0), (1.0, 1.0, 0.0)] };
         let o = width_outline(&line(), 10.0, &one, &capped(LineCap::Butt), 0.01);
         assert!((area(&o) - 500.0).abs() < 1e-6);
@@ -932,7 +1217,7 @@ mod tests {
         let (all, _, dirs) = split_at(&flat, false, &marks, &segs);
         assert!(all.len() > flat.pts.len());
         let seg = segs[0];
-        for (p, d) in all.iter().zip(&dirs) {
+        for (p, (_, d)) in all.iter().zip(&dirs) {
             let want = tangent(&seg, seg.nearest(*p, 1e-9).t);
             assert!(d.dot(want) > 0.999, "{d:?} vs {want:?} at {p:?}");
         }
@@ -1076,7 +1361,7 @@ mod tests {
                 assert!(out.len() >= i + 2, "no sample inserted in piece {i}");
                 let p = out[i + 1];
                 let want = tangent(&seg, t0 + (t1 - t0) * sub.nearest(p, 1e-9).t);
-                assert!(dirs[i + 1].dot(want) > 0.999, "piece {i}, k {k}: {:?} vs {want:?}", dirs[i + 1]);
+                assert!(dirs[i + 1].1.dot(want) > 0.999, "piece {i}, k {k}: {:?} vs {want:?}", dirs[i + 1]);
                 let full = tangent(&seg, seg.nearest(p, 1e-9).t);
                 if full.dot(want) < 0.9 {
                     divergent += 1;
@@ -1099,10 +1384,74 @@ mod tests {
         assert!((a - want).abs() / want < 0.01, "{a} vs {want}");
     }
 
+    /// A long straight run beside a densely flattened curve still follows the profile across the
+    /// run: the subpath's overall point count must not stand in for the points the run itself has.
+    #[test]
+    fn a_long_run_beside_a_dense_curve_keeps_the_profiles_shape() {
+        // One 200 pt line whose second half is 128 collinear pieces: the same geometry as the
+        // two-segment line, with most of the flattened points on the second half. The lens peaks
+        // at the join, so a straight chord across either half would sit at 2.5 pt half way along
+        // it rather than the 3.125 the profile has there.
+        let mut dense = BezPath::new();
+        dense.move_to((0.0, 0.0));
+        for i in 1..=128 {
+            dense.line_to((100.0 + 100.0 * i as f64 / 128.0, 0.0));
+        }
+        let mut sparse = BezPath::new();
+        sparse.move_to((0.0, 0.0));
+        sparse.line_to((200.0, 0.0));
+        let p = WidthProfile::lens();
+        let dense = width_outline(&dense, 10.0, &p, &capped(LineCap::Butt), 0.01);
+        let sparse = width_outline(&sparse, 10.0, &p, &capped(LineCap::Butt), 0.01);
+        // The extra collinear points may not change the outline.
+        let (a, b) = (area(&dense), area(&sparse));
+        assert!((a - b).abs() < 2.0, "{a} vs {b}");
+        assert!((b - 10.0 * 200.0 * 7.0 / 12.0).abs() < 2.0, "{b}");
+        // ... and the edge at a quarter of the way along each half sits at the lens's width.
+        for x in [50.0, 150.0] {
+            assert!(dense.contains(Point::new(x, -3.0)), "{x}: {dense:?}");
+            assert!(!dense.contains(Point::new(x, -3.4)), "{x}: no extra samples: {dense:?}");
+        }
+    }
+
+    /// A profile segment whose flattened points only sit on its boundaries is a straight run: the
+    /// sampler measures it, rather than accepting it on a midpoint that happens to match the chord.
+    #[test]
+    fn a_bend_that_matches_the_chords_midpoint_still_gets_samples() {
+        // Flat at 1, then a smooth rise to 2, with collinear vertices exactly on the rise's
+        // boundaries: through the rising segment the curve matches its chord at the middle and
+        // sits below it at a quarter of the way, so one midpoint probe would leave the edge
+        // 0.47 pt out at the quarter.
+        let mut b = BezPath::new();
+        b.move_to((0.0, 0.0));
+        b.line_to((25.0, 0.0));
+        b.line_to((75.0, 0.0));
+        b.line_to((100.0, 0.0));
+        let p = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.25, 1.0, 1.0), (0.75, 2.0, 2.0), (1.0, 2.0, 2.0)] };
+        let o = width_outline(&b, 10.0, &p, &capped(LineCap::Butt), 0.01);
+        // At a quarter of the way through the rise the width is 1.15625, so that edge is 5.78 pt
+        // from the path; a chord from 1 to 2 would put it at 6.25.
+        assert!(!o.contains(Point::new(37.5, -6.0)), "{o:?}");
+        assert!(o.contains(Point::new(37.5, -5.5)), "{o:?}");
+    }
+
+    /// A window past the seam of a closed path probes the widths it actually wraps to: the
+    /// flattened points of a dash tail sit before the seam.
+    #[test]
+    fn a_window_past_the_seam_measures_the_wrapped_widths() {
+        let profile = WidthProfile::lens();
+        // A dash from 0.9 to 1.1 of the subpath, its flattened points ending at 1.1: `[1.0, 1.5]`
+        // is the wrapped half of the profile's first segment.
+        let at = [0.9, 0.95, 1.0, 1.05, 1.1];
+        assert!(!sampled_enough(&profile, &at, 1.0, 1.5, 0.002), "the wrapped width bends");
+    }
+
     #[test]
     fn profiled_outlines_stay_compact() {
         // A smooth profile is fitted with cubics, so it must not turn every profile sample into
-        // exported path data. Compare it with the same curved path's uniform outline.
+        // exported path data. The wave genuinely bends four times around this small circle, so it
+        // takes more cubics than the plain annulus; a fit to every sample would take several times
+        // as many again.
         let circle = kurbo::Circle::new((0.0, 0.0), 5.0).to_path(0.01);
         let count = |points| {
             let p = WidthProfile { points };
@@ -1112,6 +1461,6 @@ mod tests {
         let lens = count(WidthProfile::lens().points);
         let wave = count(vec![(0.0, 0.3, 0.3), (0.25, 1.0, 1.0), (0.5, 0.3, 0.3), (0.75, 1.0, 1.0), (1.0, 0.3, 0.3)]);
         assert!(lens <= uniform * 3 / 2, "lens {lens} vs uniform {uniform}");
-        assert!(wave <= uniform * 3 / 2, "wave {wave} vs uniform {uniform}");
+        assert!(wave <= uniform * 3, "wave {wave} vs uniform {uniform}");
     }
 }

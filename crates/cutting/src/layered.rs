@@ -11,12 +11,10 @@
 //! Gradients and patterns are each one colour, named by their kind; images and meshes paint
 //! nothing to cut and are left out, with a warning.
 
+use craft_geom::{FillRule, PathData};
+use craft_pathops::{BoolOp, Cap, DEFAULT_PRECISION, Join, PathfinderOp, Shape, area, outline_stroke, pathfinder_with, try_boolean, try_unite_all};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Document, NodeId};
-use vectorcraft_geom::{FillRule, PathData};
-use vectorcraft_pathops::{
-    BoolOp, Cap, DEFAULT_PRECISION, Join, PathfinderOp, Shape, area, outline_stroke, pathfinder_with, try_boolean, try_unite_all,
-};
 
 use crate::geometry::{Painted, painted};
 use crate::placement::MM_PER_PT;

@@ -5,8 +5,8 @@
 //! filled, as it is cut ([`crate::bridges`] takes it the same way). The holes are in document
 //! points; the engine adds them as a path.
 
+use craft_geom::{BezPath, PathData, PathEl, Point, Rect, Shape, shapes};
 use vectorcraft_doc::{Document, NodeId};
-use vectorcraft_geom::{BezPath, PathData, PathEl, Point, Rect, Shape, shapes};
 
 use crate::placement::MM_PER_PT;
 
@@ -124,7 +124,7 @@ fn thinned(points: Vec<Point>, min: f64) -> Vec<Point> {
 /// Centres evenly spaced along closed outline `ring`, about `pitch` apart, added to `out`.
 fn along(ring: &BezPath, pitch: f64, out: &mut Vec<Point>) -> Result<(), String> {
     let mut pts: Vec<Point> = vec![];
-    vectorcraft_geom::flatten(ring.elements().iter().copied(), FLAT_PT, |el| {
+    craft_geom::flatten(ring.elements().iter().copied(), FLAT_PT, |el| {
         if let PathEl::MoveTo(p) | PathEl::LineTo(p) = el {
             pts.push(p);
         }

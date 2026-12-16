@@ -7,7 +7,7 @@
 //! the plan names (`docs/cutting/IMPLEMENTATION_PLAN.md` › Phase 15); none is traced from or
 //! compared against another tool's output.
 
-use vectorcraft_geom::{Anchor, PathData, Point, SubPath};
+use craft_geom::{Anchor, PathData, Point, SubPath};
 
 mod animals;
 mod boxes;
@@ -155,7 +155,7 @@ impl Kind {
             && b.x0.is_finite()
             && b.y0.is_finite()
         {
-            let to = vectorcraft_geom::Affine::translate((-b.x0, -b.y0));
+            let to = craft_geom::Affine::translate((-b.x0, -b.y0));
             for p in [&mut net.cut, &mut net.folds, &mut net.glue] {
                 p.transform(to);
             }
@@ -473,7 +473,7 @@ mod tests {
 
     /// Whether `path`'s closed outlines don't cross themselves (each curve flattened finely).
     pub(super) fn simple(path: &PathData) -> bool {
-        use vectorcraft_geom::ParamCurve;
+        use craft_geom::ParamCurve;
         path.subpaths.iter().all(|s| {
             let mut pts: Vec<Point> = vec![];
             for i in 0..s.segment_count() {
@@ -493,7 +493,7 @@ mod tests {
     /// The edge builder's arcs are circles: their points lie at the radius.
     #[test]
     fn arcs_are_round() {
-        use vectorcraft_geom::ParamCurve;
+        use craft_geom::ParamCurve;
         let mut e = Edge::from((10.0, 0.0));
         e.arc((0.0, 0.0), 10.0, 0.0, std::f64::consts::PI);
         let s = e.open();

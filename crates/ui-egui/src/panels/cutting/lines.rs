@@ -4,13 +4,14 @@
 //! made into layered vinyl (C18.30). The designs made from the art (sketch
 //! fill, rhinestones, puzzles) are in [`super::patterns`].
 
+use craft::ui::contract::ShowContainer as _;
+use craft::ui::form::Field;
 use egui::Ui;
 use serde_json::{Value, json};
 
-use super::{LABEL_W, mm_field, set};
+use super::{mm_row, set};
 use crate::VectorcraftApp;
-use crate::theme::Tokens;
-use crate::widgets;
+use crate::panels::section;
 
 /// The Contour panel: the id is the one Cut Lines had, so a saved workspace still opens it.
 pub const ID: &str = "cuttingLines";
@@ -32,11 +33,9 @@ fn weeding_rows(app: &mut VectorcraftApp, ui: &mut Ui, info: &Value) {
     }
     if boxed {
         let margin = s["weedMarginMm"].as_f64().unwrap_or(3.0);
-        widgets::label_row(ui, tl!("Margin"), LABEL_W, |ui| {
-            if let Some(v) = mm_field(ui, "weed-margin", margin, 0.0) {
-                set(app, json!({ "weedMarginMm": v.clamp(0.0, 50.0) }));
-            }
-        });
+        if let Some(v) = mm_row(ui, tl!("Margin"), "weed-margin", margin, 0.0) {
+            set(app, json!({ "weedMarginMm": v.clamp(0.0, 50.0) }));
+        }
     }
     let lines = s["weedLines"].as_bool() == Some(true);
     if super::check_hint(
@@ -50,7 +49,7 @@ fn weeding_rows(app: &mut VectorcraftApp, ui: &mut Ui, info: &Value) {
     if lines {
         // C18.24: smart lines through the design's gaps (the default), or evenly spaced.
         let smart = s["weedLinesSmart"].as_bool() != Some(false);
-        ui.indent(("cutting", "weed-lines"), |ui| {
+        super::indented(ui, true, |ui| {
             if super::check_hint(
                 ui,
                 "Smart Placement",
@@ -74,18 +73,16 @@ fn weeding_rows(app: &mut VectorcraftApp, ui: &mut Ui, info: &Value) {
         });
         let spacing = s["weedLineSpacingMm"].as_f64().unwrap_or(0.0);
         let label = if smart { tl!("Strip Size") } else { tl!("Spacing") };
-        widgets::label_row(ui, label, LABEL_W, |ui| {
-            if let Some(v) = mm_field(ui, "weed-spacing", spacing, 0.0) {
-                // C18.24: no strip is narrower than the smallest size; 0 stays 0 (50 mm).
-                let least = vectorcraft_cutting::weed::SMALLEST_STRIP_MM;
-                let v = if smart && v > 0.0 { v.max(least) } else { v };
-                set(app, json!({ "weedLineSpacingMm": v.clamp(0.0, 200.0) }));
-            }
-        });
+        if let Some(v) = mm_row(ui, label, "weed-spacing", spacing, 0.0) {
+            // C18.24: no strip is narrower than the smallest size; 0 stays 0 (50 mm).
+            let least = vectorcraft_cutting::weed::SMALLEST_STRIP_MM;
+            let v = if smart && v > 0.0 { v.max(least) } else { v };
+            set(app, json!({ "weedLineSpacingMm": v.clamp(0.0, 200.0) }));
+        }
         if smart {
-            widgets::dim_label(ui, tl!("Strip Size 10–200 mm, or 0 for 50 mm. Weeding Map… in Send to Cutter shows the strips."));
+            super::note(ui, tl!("Strip Size 10–200 mm, or 0 for 50 mm. Weeding Map… in Send to Cutter shows the strips."));
         } else {
-            widgets::dim_label(ui, tl!("Spacing 0: one line in from the middle of each side."));
+            super::note(ui, tl!("Spacing 0: one line in from the middle of each side."));
         }
     }
 }
@@ -108,24 +105,17 @@ impl Default for ContourChoice {
 /// A cut line round the selected art (C11.1): how far out, whether holes are kept, and Add
 /// Contour (`cutting.contour`, one undo step; the art set to No Cut).
 fn contour_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
     let mut c: ContourChoice = crate::panels::pstate(&ctx, "cutting-contour");
     super::intro(ui, tl!("A cut line round the selected art, for stickers and printed shapes."));
-    widgets::label_row(ui, tl!("Offset"), LABEL_W, |ui| {
-        if let Some(v) = mm_field(ui, "contour-offset", c.offset_mm, 0.0) {
-            c.offset_mm = v.clamp(0.0, vectorcraft_cutting::contour::MAX_OFFSET_MM);
-        }
-    });
+    if let Some(v) = mm_row(ui, tl!("Offset"), "contour-offset", c.offset_mm, 0.0) {
+        c.offset_mm = v.clamp(0.0, vectorcraft_cutting::contour::MAX_OFFSET_MM);
+    }
     if super::check_hint(ui, "Keep Holes", c.holes, "Also cut round the holes inside the art. Off: only the outside is cut.") {
         c.holes = !c.holes;
     }
     let selected = app.session.active().is_some_and(|st| !st.selection.is_empty());
-    if ui
-        .add_enabled(selected, egui::Button::new(tl!("Add Contour")))
-        .on_hover_text(tl!("A cut line round the selected art; the art itself is set to No Cut."))
-        .clicked()
-    {
+    if super::button(ui, tl!("Add Contour"), selected, Some(tl!("A cut line round the selected art; the art itself is set to No Cut."))) {
         c.note = Some(match app.run("cutting.contour", json!({ "offsetMm": c.offset_mm, "holes": c.holes })) {
             Ok(r) => (false, format!("{} {}", r["pieces"], tl!("contour lines on the Cut Contour layer"))),
             Err(e) => (true, e),
@@ -133,30 +123,25 @@ fn contour_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     super::select_hint(ui, selected, "Select the art first.");
     // C18.18: the sticker sheet under a heading of its own, saying what it does.
-    widgets::divider(ui);
-    widgets::section_header(ui, tl!("Sticker Sheet"));
-    widgets::dim_label(
-        ui,
-        tl!(
-            "In one step: Print & Cut on, a kiss cut round each selected design at the Offset above, a print bleed, and a stronger cut round the whole sheet."
-        ),
-    );
-    // C18.5: the contour, a print bleed, Print & Cut and a cut round the sheet, in one step.
-    if ui
-        .add_enabled(selected, egui::Button::new(tl!("Make Sticker Sheet")))
-        .on_hover_text(tl!(
+    section(tl!("Sticker Sheet")).show(ui, |ui, _| {
+        super::note(
+            ui,
+            tl!(
+                "In one step: Print & Cut on, a kiss cut round each selected design at the Offset above, a print bleed, and a stronger cut round the whole sheet."
+            ),
+        );
+        // C18.5: the contour, a print bleed, Print & Cut and a cut round the sheet, in one step.
+        let hint = tl!(
             "Print & Cut on, a kiss cut round each selected design at the Offset, a print bleed, and a stronger cut round the whole sheet, cut last."
-        ))
-        .clicked()
-    {
-        c.note = Some(match app.run("cutting.stickers", json!({ "offsetMm": c.offset_mm.min(20.0), "sheetCut": true })) {
-            Ok(r) => (false, format!("{} {}", r["pieces"], tl!("stickers, and a cut round the sheet"))),
-            Err(e) => (true, e),
-        });
-    }
-    if let Some((bad, note)) = &c.note {
-        ui.label(egui::RichText::new(note).color(if *bad { t.warning } else { t.text_dim }));
-    }
+        );
+        if super::button(ui, tl!("Make Sticker Sheet"), selected, Some(hint)) {
+            c.note = Some(match app.run("cutting.stickers", json!({ "offsetMm": c.offset_mm.min(20.0), "sheetCut": true })) {
+                Ok(r) => (false, format!("{} {}", r["pieces"], tl!("stickers, and a cut round the sheet"))),
+                Err(e) => (true, e),
+            });
+        }
+        super::outcome(ui, c.note.as_ref());
+    });
     crate::panels::set_pstate(&ctx, "cutting-contour", c);
 }
 
@@ -178,40 +163,33 @@ impl Default for BridgeChoice {
 /// Stencil bridges for the selected art (C11.5): how wide, which way, and Add Bridges
 /// (`cutting.bridges`, one undo step; the art set to No Cut and hidden under the stencil).
 fn bridge_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
     let mut c: BridgeChoice = crate::panels::pstate(&ctx, "cutting-bridges");
     super::intro(ui, tl!("Narrow bridges that keep the middles of letters (the inside of an O) joined to a stencil sheet."));
     let range = vectorcraft_cutting::bridges::WIDTH_MM;
-    widgets::label_row(ui, tl!("Bridge Width"), LABEL_W, |ui| {
-        if let Some(v) = mm_field(ui, "bridge-width", c.width_mm, *range.start()) {
-            c.width_mm = v.clamp(*range.start(), *range.end());
-        }
-    });
+    if let Some(v) = mm_row(ui, tl!("Bridge Width"), "bridge-width", c.width_mm, *range.start()) {
+        c.width_mm = v.clamp(*range.start(), *range.end());
+    }
     let labels = ["Vertical", "Horizontal"];
-    widgets::label_row(ui, tl!("Direction"), LABEL_W, |ui| {
-        let shown = if c.horizontal { labels[1] } else { labels[0] };
-        if let Some(i) = widgets::dropdown(ui, ("cutting", "bridge-direction"), shown, &labels, 110.0) {
-            c.horizontal = i == 1;
-        }
-    });
+    if let Some(i) = super::choice(ui, tl!("Direction"), "bridge-direction", Some(usize::from(c.horizontal)), &labels) {
+        c.horizontal = i == 1;
+    }
     let selected = app.session.active().is_some_and(|st| !st.selection.is_empty());
-    if ui
-        .add_enabled(selected, egui::Button::new(tl!("Add Bridges")))
-        .on_hover_text(tl!("Joins each hole's middle (the inside of an O) to the art round it, so a stencil keeps it. The stencil is added over the art, which is hidden and set to No Cut."))
-        .clicked()
-    {
+    let hint = tl!(
+        "Joins each hole's middle (the inside of an O) to the art round it, so a stencil keeps it. The stencil is added over the art, which is hidden and set to No Cut."
+    );
+    if super::button(ui, tl!("Add Bridges"), selected, Some(hint)) {
         let direction = if c.horizontal { "horizontal" } else { "vertical" };
         c.note = Some(match app.run("cutting.bridges", json!({ "widthMm": c.width_mm, "direction": direction })) {
-            Ok(r) if r["unbridged"].as_u64().unwrap_or(0) > 0 => (true, format!("{} {} · {} {}", r["bridges"], tl!("bridges"), r["unbridged"], tl!("holes missed: try the other direction"))),
+            Ok(r) if r["unbridged"].as_u64().unwrap_or(0) > 0 => {
+                (true, format!("{} {} · {} {}", r["bridges"], tl!("bridges"), r["unbridged"], tl!("holes missed: try the other direction")))
+            }
             Ok(r) => (false, format!("{} {}", r["bridges"], tl!("bridges"))),
             Err(e) => (true, e),
         });
     }
     super::select_hint(ui, selected, "Select the art first.");
-    if let Some((bad, note)) = &c.note {
-        ui.label(egui::RichText::new(note).color(if *bad { t.warning } else { t.text_dim }));
-    }
+    super::outcome(ui, c.note.as_ref());
     crate::panels::set_pstate(&ctx, "cutting-bridges", c);
 }
 
@@ -228,7 +206,6 @@ struct VinylChoice {
 /// Layered vinyl (C18.30): the base colour (automatic, none or one of the selection's colours),
 /// the overlap, and Make Vinyl Layers (`cutting.vinylLayers`, one undo step).
 fn vinyl_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
     let mut c: VinylChoice = crate::panels::pstate(&ctx, "cutting-vinyl");
     super::intro(
@@ -247,30 +224,23 @@ fn vinyl_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         Some(name) => colours.iter().position(|n| n == name).map_or(0, |i| i + 2),
     };
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    widgets::label_row(ui, tl!("Base"), LABEL_W, |ui| {
-        if let Some(i) = widgets::dropdown(ui, ("cutting", "vinyl-base"), refs.get(shown).copied().unwrap_or("Automatic"), &refs, super::CHOICE_W) {
-            c.base = match i {
-                0 => None,
-                1 => Some("none".into()),
-                _ => colours.get(i - 2).cloned(),
-            };
-        }
-    });
-    widgets::label_row(ui, tl!("Overlap"), LABEL_W, |ui| {
-        let (lo, hi) = vectorcraft_cutting::layered::OVERLAP_MM;
-        if let Some(v) = mm_field(ui, "vinyl-overlap", c.overlap_mm, lo) {
-            c.overlap_mm = v.clamp(lo, hi);
-        }
-    });
-    widgets::dim_label(ui, tl!("How far each colour runs under the colours above it. With a base, 0 is usually right."));
+    let mut picked = None;
+    Field::new(tl!("Base")).show(ui, |ui, _| picked = super::pick(ui, tl!("Base"), "vinyl-base", Some(shown), &refs));
+    if let Some(i) = picked {
+        c.base = match i {
+            0 => None,
+            1 => Some("none".into()),
+            _ => colours.get(i - 2).cloned(),
+        };
+    }
+    let (lo, hi) = vectorcraft_cutting::layered::OVERLAP_MM;
+    if let Some(v) = mm_row(ui, tl!("Overlap"), "vinyl-overlap", c.overlap_mm, lo) {
+        c.overlap_mm = v.clamp(lo, hi);
+    }
+    super::note(ui, tl!("How far each colour runs under the colours above it. With a base, 0 is usually right."));
     let selected = !ids.is_empty();
-    if ui
-        .add_enabled(selected, egui::Button::new(tl!("Make Vinyl Layers")))
-        .on_hover_text(tl!(
-            "Replaces the selected art with one filled shape for each colour, each on a layer of its own; the job is then cut by layer."
-        ))
-        .clicked()
-    {
+    let hint = tl!("Replaces the selected art with one filled shape for each colour, each on a layer of its own; the job is then cut by layer.");
+    if super::button(ui, tl!("Make Vinyl Layers"), selected, Some(hint)) {
         let base = c.base.clone().unwrap_or_else(|| "auto".into());
         c.note = Some(match app.run("cutting.vinylLayers", json!({ "base": base, "overlapMm": c.overlap_mm })) {
             Ok(r) => {
@@ -283,9 +253,7 @@ fn vinyl_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         c.base = None;
     }
     super::select_hint(ui, selected, "Select the design first.");
-    if let Some((bad, note)) = &c.note {
-        ui.label(egui::RichText::new(note).color(if *bad { t.warning } else { t.text_dim }));
-    }
+    super::outcome(ui, c.note.as_ref());
     crate::panels::set_pstate(&ctx, "cutting-vinyl", c);
 }
 
@@ -312,96 +280,107 @@ pub fn show_stencil(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// The Weeding panel.
 pub fn show_weeding(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let Ok(info) = app.session.execute("cutting.settings.get", &json!({})) else {
-        widgets::dim_label(ui, tl!("Open a document to cut it."));
+    if !super::has_document(app, ui) {
         return;
-    };
+    }
+    let Ok(info) = app.session.execute("cutting.settings.get", &json!({})) else { return };
     weeding_rows(app, ui, &info);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
-    fn panel_texts(app: &mut VectorcraftApp, ctx: &egui::Context, show: fn(&mut VectorcraftApp, &mut Ui)) -> Vec<String> {
-        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 1600.0))), ..Default::default() };
-        let mut out = ctx.run_ui(raw, |ui| show(app, ui));
-        out.textures_delta.clear();
-        out.shapes
-            .iter()
-            .filter_map(|c| match &c.shape {
-                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
-                _ => None,
-            })
-            .collect()
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::tests::panel_harness::Panel;
+
+    type Show = fn(&mut VectorcraftApp, &mut Ui);
+
+    /// `app` with the panel `which` names drawn over it: a test changes `which` to draw another.
+    fn panel(app: VectorcraftApp, which: &Rc<Cell<Show>>) -> Panel {
+        let which = Rc::clone(which);
+        Panel::showing(app, move |app, ui| (which.get())(app, ui))
+    }
+
+    /// A new app, with a document `size` points wide and high when one is given.
+    fn app(size: Option<(u32, u32)>) -> VectorcraftApp {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        if let Some((w, h)) = size {
+            app.run("file.new", json!({"width": w, "height": h})).unwrap();
+        }
+        app
+    }
+
+    /// Whether the panel shows `t`: as painted text, or as a control's name or its value.
+    fn has(panel: &Panel, t: &str) -> bool {
+        !panel.painted(t).is_empty() || panel.shows(t) || panel.shows_value(t)
+    }
+
+    /// Runs `id` on the panel's app, then draws the panel again.
+    fn run(panel: &mut Panel, id: &str, p: Value) -> Value {
+        let r = panel.app().run(id, p).unwrap();
+        redraw(panel);
+        r
+    }
+
+    /// Draws the panel again, as after a change it didn't make itself.
+    fn redraw(panel: &mut Panel) {
+        panel.frame();
+        panel.frame();
     }
 
     /// C8.2, C8.3: the weeding switches, their numbers shown once they are on.
     #[test]
     fn the_panel_switches_weeding_on() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let ctx = egui::Context::default();
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        let texts = panel_texts(&mut app, &ctx, show_weeding);
-        assert!(texts.iter().any(|t| t == "Weed Box") && texts.iter().any(|t| t == "Weed Lines"), "{texts:?}");
-        assert!(!texts.iter().any(|t| t == "Margin" || t == "Spacing"), "off: no numbers");
-        app.run("cutting.settings.set", json!({"weedBox": true, "weedLines": true, "weedMarginMm": 5})).unwrap();
-        let texts = panel_texts(&mut app, &ctx, show_weeding);
+        let which = Rc::new(Cell::new(show_weeding as Show));
+        let mut p = panel(app(Some((200, 200))), &which);
+        assert!(has(&p, "Weed Box") && has(&p, "Weed Lines"), "{:?}", p.texts());
+        assert!(!has(&p, "Margin") && !has(&p, "Spacing"), "off: no numbers");
+        run(&mut p, "cutting.settings.set", json!({"weedBox": true, "weedLines": true, "weedMarginMm": 5}));
         // C18.24: smart placement at first, its strip size; off, the even spacing.
-        assert!(
-            texts.iter().any(|t| t == "Margin")
-                && texts.iter().any(|t| t == "Strip Size")
-                && texts.iter().any(|t| t == "Smart Placement")
-                && texts.iter().any(|t| t == "Between Pieces"),
-            "{texts:?}"
-        );
-        app.run("cutting.settings.set", json!({"weedLinesSmart": false})).unwrap();
-        let texts = panel_texts(&mut app, &ctx, show_weeding);
-        assert!(texts.iter().any(|t| t == "Spacing") && !texts.iter().any(|t| t == "Strip Size" || t == "Between Pieces"), "{texts:?}");
-        assert!(app.run("cutting.settings.set", json!({"weedMarginMm": 80})).is_err(), "out of range");
+        assert!(has(&p, "Margin") && has(&p, "Strip Size") && has(&p, "Smart Placement") && has(&p, "Between Pieces"), "{:?}", p.texts());
+        run(&mut p, "cutting.settings.set", json!({"weedLinesSmart": false}));
+        assert!(has(&p, "Spacing") && !has(&p, "Strip Size") && !has(&p, "Between Pieces"), "{:?}", p.texts());
+        assert!(p.app().run("cutting.settings.set", json!({"weedMarginMm": 80})).is_err(), "out of range");
     }
 
     /// C18.30: the Vinyl Layers panel lists the selection's colours as bases; Make Vinyl Layers
     /// replaces the art with a layer for each colour.
     #[test]
     fn the_panel_makes_vinyl_layers() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let ctx = egui::Context::default();
-        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-        let texts = panel_texts(&mut app, &ctx, show_vinyl);
-        assert!(texts.iter().any(|t| t == "Make Vinyl Layers") && texts.iter().any(|t| t == "Select the design first."), "{texts:?}");
-        app.run("shape.ellipse", json!({"x": 10, "y": 10, "width": 100, "height": 80})).unwrap();
-        app.run("stroke.set", json!({"weight": 6})).unwrap();
-        let texts = panel_texts(&mut app, &ctx, show_vinyl);
-        assert!(texts.iter().any(|t| t == "Automatic"), "{texts:?}");
-        let made = app.run("cutting.vinylLayers", json!({})).unwrap();
+        let which = Rc::new(Cell::new(show_vinyl as Show));
+        let mut p = panel(app(Some((300, 300))), &which);
+        assert!(has(&p, "Make Vinyl Layers") && has(&p, "Select the design first."), "{:?}", p.texts());
+        run(&mut p, "shape.ellipse", json!({"x": 10, "y": 10, "width": 100, "height": 80}));
+        run(&mut p, "stroke.set", json!({"weight": 6}));
+        assert!(has(&p, "Automatic"), "{:?}", p.texts());
+        let made = run(&mut p, "cutting.vinylLayers", json!({}));
         assert!(!made["layers"].as_array().unwrap().is_empty(), "{made}");
-        assert!(app.session.active().unwrap().doc.layers.iter().any(|l| l.name.as_deref().is_some_and(|n| n.ends_with("(base)"))));
+        assert!(p.app().session.active().unwrap().doc.layers.iter().any(|l| l.name.as_deref().is_some_and(|n| n.ends_with("(base)"))));
     }
 
     /// C11.1: the Contour section; Add Contour works on the selection.
     #[test]
     fn the_panel_adds_a_contour() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let ctx = egui::Context::default();
-        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-        let texts = panel_texts(&mut app, &ctx, show);
-        assert!(texts.iter().any(|t| t == "Add Contour") && texts.iter().any(|t| t == "Keep Holes"), "{texts:?}");
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-        app.run("cutting.contour", json!({"offsetMm": 2})).unwrap();
-        assert!(app.session.active().unwrap().doc.layers.iter().any(|l| l.name.as_deref() == Some("Cut Contour")));
+        let which = Rc::new(Cell::new(show as Show));
+        let mut p = panel(app(Some((300, 300))), &which);
+        assert!(has(&p, "Add Contour") && has(&p, "Keep Holes"), "{:?}", p.texts());
+        run(&mut p, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50}));
+        run(&mut p, "cutting.contour", json!({"offsetMm": 2}));
+        assert!(p.app().session.active().unwrap().doc.layers.iter().any(|l| l.name.as_deref() == Some("Cut Contour")));
     }
 
     /// C11.5: the Stencil section; Add Bridges works on the selection.
     #[test]
     fn the_panel_adds_bridges() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let ctx = egui::Context::default();
-        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-        let texts = panel_texts(&mut app, &ctx, show_stencil);
-        assert!(texts.iter().any(|t| t == "Add Bridges") && texts.iter().any(|t| t == "Vertical"), "{texts:?}");
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-        let r = app.run("cutting.bridges", json!({})).unwrap();
+        let which = Rc::new(Cell::new(show_stencil as Show));
+        let mut p = panel(app(Some((300, 300))), &which);
+        assert!(has(&p, "Add Bridges") && has(&p, "Vertical"), "{:?}", p.texts());
+        run(&mut p, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50}));
+        let r = run(&mut p, "cutting.bridges", json!({}));
         assert_eq!(r["bridges"], json!(0), "a square has no hole");
     }
 }

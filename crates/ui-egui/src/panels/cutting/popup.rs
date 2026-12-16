@@ -2,14 +2,14 @@
 //! (`cutting.popup`): the base's height, the struts' width, the folds' dashes and the card's
 //! margin; with a pop-up alone selected, it is made again in place with them.
 
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft::ui::form::Field;
+use craft::ui::text::NumberField;
 use egui::Ui;
 use serde_json::json;
 use vectorcraft_cutting::popup::{BASE_PCT, DASH_MM, MARGIN_MM, Options, STRUT_MM};
 
-use super::LABEL_W;
 use crate::VectorcraftApp;
-use crate::theme::Tokens;
-use crate::widgets;
 
 pub const ID: &str = "cuttingPopUp";
 
@@ -20,23 +20,36 @@ struct PopUpChoice {
     note: Option<(bool, String)>,
 }
 
-/// A number field shown with `suffix` and `decimals`, stepped by `step`, kept to `lo`–`hi`.
+/// A number field shown with `unit` and `decimals`, stepped by `step`, kept to `lo`–`hi`.
 /// `hint` says what it is, on hover over the field.
 fn number_row(
     ui: &mut Ui,
     (label, hint): (&str, &str),
     id: &'static str,
     v: &mut f64,
-    (suffix, decimals, step): (&str, usize, f64),
+    (unit, decimals, step): (&'static str, usize, f64),
     (lo, hi): (f64, f64),
 ) {
-    widgets::label_row(ui, label, LABEL_W, |ui| {
-        let r = ui.scope(|ui| widgets::spin_plain(ui, ("cutting", id), *v, suffix, decimals, 80.0, step, lo, &[]));
-        r.response.on_hover_text(hint);
-        if let Some(n) = r.inner {
-            *v = n.clamp(lo, hi);
-        }
+    let places = 10f64.powi(decimals.min(6) as i32);
+    let shown = (*v * places).round() / places;
+    let mut typed = None;
+    Field::new(label.to_string()).show(ui, |ui, _| {
+        typed = NumberField::new(label.to_string(), Bind::given(Some(shown)))
+            .id_salt(("cutting", id))
+            .unit(unit)
+            .range(lo..=hi)
+            .step(step)
+            .commit_decimals(decimals)
+            .tooltip(hint.to_string())
+            .show(ui)
+            .events
+            .committed()
+            .copied()
+            .flatten();
     });
+    if let Some(n) = typed.filter(|n| *n != shown) {
+        *v = n.clamp(lo, hi);
+    }
 }
 
 /// Whether the selection is one pop-up, which Make makes again in place.
@@ -53,23 +66,22 @@ fn popup_selected(app: &VectorcraftApp) -> bool {
 }
 
 fn popup_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
     let mut c: PopUpChoice = crate::panels::pstate(&ctx, "cutting-popup");
     super::intro(ui, tl!("Makes the selected design into a card that folds in half, the design standing up when the card is opened."));
     let base = tl!("A bar under the design, as a share of its height, so every part stands on one straight fold.");
-    number_row(ui, (tl!("Base Width"), base), "popup-base", &mut c.opt.base_pct, (" %", 1, 1.0), BASE_PCT);
+    number_row(ui, (tl!("Base Width"), base), "popup-base", &mut c.opt.base_pct, ("%", 1, 1.0), BASE_PCT);
     let strut = tl!("The narrow strips from the top of each part to a fold on the back of the card, holding it upright.");
-    number_row(ui, (tl!("Strut Width"), strut), "popup-strut", &mut c.opt.strut_mm, (" mm", 2, 0.5), STRUT_MM);
+    number_row(ui, (tl!("Strut Width"), strut), "popup-strut", &mut c.opt.strut_mm, ("mm", 2, 0.5), STRUT_MM);
     let dash = tl!("The folds are cut as dashes this long, with gaps as long, so the card bends along them.");
-    number_row(ui, (tl!("Dash Pitch"), dash), "popup-dash", &mut c.opt.dash_mm, (" mm", 2, 0.25), DASH_MM);
+    number_row(ui, (tl!("Dash Pitch"), dash), "popup-dash", &mut c.opt.dash_mm, ("mm", 2, 0.25), DASH_MM);
     let margin = tl!("How much larger than the pop-up the card is on each side.");
-    number_row(ui, (tl!("Margin"), margin), "popup-margin", &mut c.opt.margin_mm, (" mm", 1, 1.0), MARGIN_MM);
+    number_row(ui, (tl!("Margin"), margin), "popup-margin", &mut c.opt.margin_mm, ("mm", 1, 1.0), MARGIN_MM);
     let one = popup_selected(app);
     let selected = app.session.active().is_some_and(|st| !st.selection.is_empty());
     let label = if one { tl!("Apply to Selected Pop Up") } else { tl!("Make Pop Up") };
     let hint = tl!("A card that folds in half, the design standing up when it is opened at a right angle; the design is left to be printed.");
-    if ui.add_enabled(selected, egui::Button::new(label)).on_hover_text(hint).clicked() {
+    if super::button(ui, label, selected, Some(hint)) {
         let o = c.opt;
         let p = json!({ "baseWidthPct": o.base_pct, "strutWidthMm": o.strut_mm, "dashPitchMm": o.dash_mm, "marginMm": o.margin_mm });
         c.note = Some(match app.run("cutting.popup", p) {
@@ -85,9 +97,7 @@ fn popup_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
     }
     super::select_hint(ui, selected, "Select the design to pop up.");
-    if let Some((bad, note)) = &c.note {
-        ui.label(egui::RichText::new(note).color(if *bad { t.warning } else { t.text_dim }));
-    }
+    super::outcome(ui, c.note.as_ref());
     crate::panels::set_pstate(&ctx, "cutting-popup", c);
 }
 
@@ -100,37 +110,64 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
-    fn texts(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<String> {
-        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 800.0))), ..Default::default() };
-        let mut out = ctx.run_ui(raw, |ui| show(app, ui));
-        out.textures_delta.clear();
-        out.shapes
-            .iter()
-            .filter_map(|c| match &c.shape {
-                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
-                _ => None,
-            })
-            .collect()
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::tests::panel_harness::Panel;
+
+    type Show = fn(&mut VectorcraftApp, &mut Ui);
+
+    /// `app` with the panel `which` names drawn over it: a test changes `which` to draw another.
+    fn panel(app: VectorcraftApp, which: &Rc<Cell<Show>>) -> Panel {
+        let which = Rc::clone(which);
+        Panel::showing(app, move |app, ui| (which.get())(app, ui))
+    }
+
+    /// A new app, with a document `size` points wide and high when one is given.
+    fn app(size: Option<(u32, u32)>) -> VectorcraftApp {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        if let Some((w, h)) = size {
+            app.run("file.new", json!({"width": w, "height": h})).unwrap();
+        }
+        app
+    }
+
+    /// Whether the panel shows `t`: as painted text, or as a control's name or its value.
+    fn has(panel: &Panel, t: &str) -> bool {
+        !panel.painted(t).is_empty() || panel.shows(t) || panel.shows_value(t)
+    }
+
+    /// Runs `id` on the panel's app, then draws the panel again.
+    fn run(panel: &mut Panel, id: &str, p: Value) -> Value {
+        let r = panel.app().run(id, p).unwrap();
+        redraw(panel);
+        r
+    }
+
+    /// Draws the panel again, as after a change it didn't make itself.
+    fn redraw(panel: &mut Panel) {
+        panel.frame();
+        panel.frame();
     }
 
     /// C16.1: the settings, Make Pop Up once something is selected, Apply with a pop-up selected.
     #[test]
     fn the_panel_makes_a_pop_up() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let ctx = egui::Context::default();
-        assert!(texts(&mut app, &ctx).iter().any(|t| t == "Open a document to cut it."));
-        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        let t = texts(&mut app, &ctx);
+        let which = Rc::new(Cell::new(show as Show));
+        let mut p = panel(app(None), &which);
+        assert!(has(&p, "Open a document to cut it."), "{:?}", p.texts());
+        run(&mut p, "file.new", json!({"width": 400, "height": 400}));
         for label in ["Base Width", "Strut Width", "Dash Pitch", "Margin", "Make Pop Up", "Select the design to pop up."] {
-            assert!(t.iter().any(|x| x == label), "{label}: {t:?}");
+            assert!(has(&p, label), "{label}: {:?}", p.texts());
         }
-        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 80})).unwrap();
-        assert!(!texts(&mut app, &ctx).iter().any(|x| x == "Select the design to pop up."));
-        let r = app.run("cutting.popup", json!({})).unwrap();
-        app.run("select.set", json!({"ids": [r["id"]]})).unwrap();
-        assert!(popup_selected(&app));
-        assert!(texts(&mut app, &ctx).iter().any(|x| x == "Apply to Selected Pop Up"));
+        run(&mut p, "shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 80}));
+        assert!(!has(&p, "Select the design to pop up."));
+        let r = run(&mut p, "cutting.popup", json!({}));
+        run(&mut p, "select.set", json!({"ids": [r["id"]]}));
+        assert!(popup_selected(&p.app()));
+        assert!(has(&p, "Apply to Selected Pop Up"), "{:?}", p.texts());
     }
 }

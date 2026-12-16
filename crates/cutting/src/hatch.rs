@@ -5,8 +5,8 @@
 //! cut ([`crate::bridges`] takes it the same way); the lines are in document points, and the
 //! engine adds them as a path.
 
+use craft_geom::{BezPath, FillRule, PathData, Point, Shape};
 use vectorcraft_doc::{Document, NodeId};
-use vectorcraft_geom::{BezPath, FillRule, PathData, Point, Shape};
 
 use crate::placement::MM_PER_PT;
 
@@ -179,8 +179,8 @@ fn spiral(area: &PathData, spacing: f64) -> Result<PathData, String> {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Rect, shapes};
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_geom::{Rect, shapes};
 
     use super::*;
 

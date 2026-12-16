@@ -6,7 +6,7 @@
 
 use std::f64::consts::{PI, TAU};
 
-use vectorcraft_geom::{PathData, SubPath};
+use craft_geom::{PathData, SubPath};
 
 use super::{Edge, Kind, Net, P, Param, THICKNESS, Unit, Values, polygon, tray};
 
@@ -27,7 +27,7 @@ fn circle(c: P, r: f64) -> SubPath {
 
 /// `net`'s paths moved by `d`.
 fn moved(net: &Net, d: P) -> Net {
-    let to = vectorcraft_geom::Affine::translate(d);
+    let to = craft_geom::Affine::translate(d);
     Net {
         cut: net.cut.transformed(to),
         folds: net.folds.transformed(to),

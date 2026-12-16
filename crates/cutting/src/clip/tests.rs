@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
+use craft_geom::{Rect, Shape, shapes};
 use vectorcraft_cutjob::CuttingSettings;
 use vectorcraft_doc::{Appearance, Node, NodeKind};
-use vectorcraft_geom::{Rect, Shape, shapes};
 
 use super::*;
 use crate::geometry::{Outline, outlines};

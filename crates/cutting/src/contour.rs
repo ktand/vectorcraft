@@ -7,11 +7,11 @@
 
 use std::collections::BTreeMap;
 
+use craft_geom::{BezPath, FillRule, PathData, PathEl, Point, Shape, SubPath};
+use craft_pathops::{Join, offset_path, try_unite_all};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_cutjob::Op;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, ForeignAttribute, LayerColor, Node, NodeId, NodeKind};
-use vectorcraft_geom::{BezPath, FillRule, PathData, PathEl, Point, Shape, SubPath};
-use vectorcraft_pathops::{Join, offset_path, try_unite_all};
 
 use crate::ops::{NS, PREFIX, set_own_op};
 use crate::placement::MM_PER_PT;
@@ -150,7 +150,7 @@ fn outside(p: &PathData) -> PathData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_geom::Rect;
+    use craft_geom::Rect;
 
     fn doc_with(nodes: Vec<Node>) -> (Document, Vec<NodeId>) {
         let mut d = Document::new(500.0, 500.0);

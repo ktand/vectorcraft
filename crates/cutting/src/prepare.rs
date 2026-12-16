@@ -4,8 +4,8 @@
 //! cut area stops the job, naming its object; with `clipToMat` it is cut up to the area's edge
 //! instead, in pieces, with a warning.
 
+use craft_geom::{BezPath, PathEl};
 use vectorcraft_cutjob::{JobWarning, MAX_POINTS, Native, OpKind, Piece, RectMm, SourceRef};
-use vectorcraft_geom::{BezPath, PathEl};
 
 use crate::geometry::Outline;
 use crate::placement::Placement;
@@ -76,7 +76,7 @@ fn curve_of(path: &BezPath, closed: bool, points: &[[f64; 2]]) -> Option<Box<Cur
     let mut start: Option<[f64; 2]> = None;
     let mut at = [0.0, 0.0];
     let mut pieces = vec![];
-    let xy = |p: vectorcraft_geom::Point| [p.x, p.y];
+    let xy = |p: craft_geom::Point| [p.x, p.y];
     for el in path.elements() {
         match *el {
             PathEl::MoveTo(p) => {
@@ -183,7 +183,7 @@ pub fn prepare(
         let on_mat = placement.doc_to_mat * o.path.clone();
         let mut points: Vec<[f64; 2]> = vec![];
         let mut finite = true;
-        vectorcraft_geom::flatten(on_mat.elements().iter().copied(), tolerance, |el| match el {
+        craft_geom::flatten(on_mat.elements().iter().copied(), tolerance, |el| match el {
             PathEl::MoveTo(p) | PathEl::LineTo(p) => {
                 finite &= p.x.is_finite() && p.y.is_finite();
                 if points.len() < budget {

@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_cutjob::Op;
@@ -11,7 +12,6 @@ use vectorcraft_cutting::calibration::{SIZE_MM, sheet};
 use vectorcraft_cutting::ops::set_own_op;
 use vectorcraft_cutting::placement::MM_PER_PT;
 use vectorcraft_doc::{Appearance, Node, NodeId};
-use vectorcraft_geom::{Affine, PathData};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
 

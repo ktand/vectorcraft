@@ -9,14 +9,12 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
-use zune_jpeg::zune_core::bytestream::ZCursor;
-use zune_jpeg::zune_core::colorspace::ColorSpace;
-use zune_jpeg::zune_core::options::DecoderOptions;
-
 use crate::ImageBlob;
 
-/// Most pixels a CMYK image is decoded with (256 MB of samples): larger ones decode as RGB.
-pub const MAX_CMYK_PIXELS: u64 = 1 << 26;
+/// Most pixels a CMYK image is decoded with: as many as [`crate::MAX_RASTER_ALLOC`] holds at four
+/// bytes a pixel (536,870,912 on the desktop, 134,217,728 in the web app), the most an image's
+/// pixels are decoded to as RGBA. Larger ones aren't read as inks.
+pub const MAX_CMYK_PIXELS: u64 = crate::MAX_RASTER_ALLOC / 4;
 
 /// The ink amounts of a CMYK image: C, M, Y and K bytes per pixel, 0 is no ink.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,12 +42,7 @@ fn pixels(width: u32, height: u32) -> Option<u64> {
 /// The number of colour components of JPEG `bytes` (its frame header); `None` when they aren't a
 /// JPEG.
 pub fn jpeg_components(bytes: &[u8]) -> Option<usize> {
-    if !bytes.starts_with(&[0xFF, 0xD8]) {
-        return None;
-    }
-    let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), DecoderOptions::default());
-    d.decode_headers().ok()?;
-    Some(d.info()?.components as usize)
+    craft_image_codecs::jpeg_inks::jpeg_components(bytes)
 }
 
 fn is_tiff(bytes: &[u8]) -> bool {
@@ -448,14 +441,6 @@ fn extra_samples(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Vec<u16> {
     d.find_tag_unsigned_vec::<u16>(tiff::tags::Tag::ExtraSamples).ok().flatten().unwrap_or_default()
 }
 
-/// Does `kind`, the color type of the TIFF `d` reads, hold inks that Open and Place keep: CMYK of 8
-/// or 16 bits, with no extra sample that the file names as alpha? The decoder gives a CMYK color
-/// type to a file whose alpha follows another extra sample. [`ImageBlob::cmyk`] reads the inks of
-/// such a file all the same: a document saved with one as a CMYK image keeps it.
-fn cmyk_inks(kind: tiff::ColorType, d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> bool {
-    matches!(kind, tiff::ColorType::CMYK(8 | 16)) && !extra_samples(d).iter().any(|e| matches!(e, 1 | 2))
-}
-
 /// Most samples a pixel of a TIFF is read with, its color and extra samples included, as the
 /// file's SamplesPerPixel counts them: VectorCraft's own limit.
 const MAX_EXTRA_SAMPLES_PIXEL: usize = 64;
@@ -496,12 +481,25 @@ fn row_buffer<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder::Decoder<R
 /// [`crate::MAX_RASTER_ALLOC`]. The decoder may then decode no more than those samples, and read no
 /// strip or tile of more compressed bytes than the file holds (nor more than its own limit of
 /// 128 MiB).
+#[cfg(test)]
 fn with_room<R: std::io::Read + std::io::Seek>(
+    d: tiff::decoder::Decoder<R>,
+    file: usize,
+    n: usize,
+    per: usize,
+    bits: u8,
+) -> Option<tiff::decoder::Decoder<R>> {
+    with_output_room(d, file, n, per, bits, 4)
+}
+
+/// Reserve room for decoded samples and either RGBA (four bytes) or inks plus alpha (five).
+fn with_output_room<R: std::io::Read + std::io::Seek>(
     mut d: tiff::decoder::Decoder<R>,
     file: usize,
     n: usize,
     per: usize,
     bits: u8,
+    output: u64,
 ) -> Option<tiff::decoder::Decoder<R>> {
     if per > MAX_EXTRA_SAMPLES_PIXEL {
         return None;
@@ -509,7 +507,7 @@ fn with_room<R: std::io::Read + std::io::Seek>(
     let row = row_buffer(&mut d)?;
     let need = n.checked_mul(per)?.checked_mul(usize::from(bits.div_ceil(8)))?;
     let copies = if per > 1 && planar(&mut d) { 2 } else { 1 };
-    let peak = u64::try_from(need).ok()?.checked_mul(copies)?.checked_add(u64::try_from(n).ok()?.checked_mul(4)?)?.checked_add(row)?;
+    let peak = u64::try_from(need).ok()?.checked_mul(copies)?.checked_add(u64::try_from(n).ok()?.checked_mul(output)?)?.checked_add(row)?;
     if peak > crate::MAX_RASTER_ALLOC {
         return None;
     }
@@ -525,8 +523,8 @@ fn planar<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder::Decoder<R>) -
 }
 
 /// The samples of the `n` pixels of the TIFF `d` reads, `per` to a pixel (the number its color
-/// type has), pixel by pixel and 8 bits each (16-bit samples to their high byte), whether the file
-/// stores each pixel's samples together or one plane per channel. `None` when they don't decode to
+/// type has), pixel by pixel and 8 bits each (16-bit samples rounded to the nearest), whether the
+/// file stores each pixel's samples together or one plane per channel. `None` when they don't decode to
 /// that many samples, which includes images whose planes together need more than the decoder's
 /// limit (256 MiB of samples), and, before any decoding, files with more than
 /// [`MAX_EXTRA_SAMPLES_PIXEL`] samples a pixel, files whose samples aren't unsigned integers (a
@@ -535,7 +533,7 @@ fn planar<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder::Decoder<R>) -
 pub(crate) fn read_samples(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>, n: usize, per: usize) -> Option<Vec<u8>> {
     Some(match read_samples_at_depth(d, n, per)? {
         Samples::Eight(v) => v,
-        Samples::Sixteen(v) => v.iter().map(|s| (s >> 8) as u8).collect(),
+        Samples::Sixteen(v) => v.iter().map(|&s| u8::try_from((u32::from(s) + 128) / 257).unwrap_or(u8::MAX)).collect(),
     })
 }
 
@@ -574,7 +572,7 @@ fn read_samples_at_depth<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder
     decode_samples(d, n, per)
 }
 
-/// [`read_samples_at_depth`] without its checks, for a decoder that [`with_room`] made. Its tags
+/// [`read_samples_at_depth`] without its checks, for a decoder that [`with_output_room`] made. Its tags
 /// can't be read once its limits are set: the decoder holds a tag's values to its decoding limit.
 fn decode_samples<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder::Decoder<R>, n: usize, per: usize) -> Option<Samples> {
     let mut buf = tiff::decoder::DecodingResult::U8(Vec::new());
@@ -618,24 +616,249 @@ pub fn icc_color_space(icc: &[u8]) -> Option<[u8; 4]> {
     icc.get(16..20)?.try_into().ok()
 }
 
-/// The ICC profile of TIFF tag 34675 (ICCProfile) of the image `d` reads; `None` without one.
+/// The most bytes of an ICC profile a TIFF's tag 34675 is read with (16 MiB).
+const MAX_TIFF_ICC: u64 = 16 << 20;
+
+/// The ICC profile of TIFF tag 34675 (ICCProfile, of type UNDEFINED or BYTE) of the image `d`
+/// reads, as its bytes; `None` without one and for one over [`MAX_TIFF_ICC`] bytes.
 fn tiff_icc(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<Vec<u8>> {
-    d.get_tag_u8_vec(tiff::tags::Tag::IccProfile).ok().filter(|icc| !icc.is_empty())
+    use tiff::tags::{Tag, Type, ValueBuffer};
+    tiff_icc_len(d)?;
+    let mut ifd = d.image_ifd();
+    let mut buf = ValueBuffer::empty(Type::UNDEFINED);
+    ifd.find_tag_buf(Tag::IccProfile, &mut buf).ok()??;
+    Some(buf.as_bytes().to_vec())
 }
 
-/// The ICC profile of TIFF `bytes`' first image (tag 34675), read with the `tiff` decoder's own
-/// limits, whatever the size of the image; `None` for other images and TIFFs without one.
+/// JPEG strip or tile storage read from the first TIFF directory: the largest decoded chunk's
+/// bytes outside the decoder's limits, and its compressed bytes plus tables within the limits.
+/// The declared chunk length is clamped to the file's length. When any chunk's JPEG (its
+/// JPEGTables followed by the chunk) is progressive, or its first scan carries fewer components
+/// than its frame, the decoder also holds two bytes a coefficient for each component of the whole
+/// chunk, with sides rounded up to 32 (the largest MCU); those bytes are outside the limits too.
+/// Returns `(0, 0)` for other compressions, and `None` when the JPEG headers can't be read within
+/// the steps [`oversized_tiff`] allows.
+pub fn tiff_jpeg_chunk_bytes(bytes: &[u8]) -> Option<(u64, u64)> {
+    use tiff::decoder::ChunkType;
+    use tiff::tags::Tag;
+    let mut d = tiff_decoder(bytes)?;
+    let (compression, compressed) = tiff_chunk_bytes(&mut d, bytes.len() as u64)?;
+    if compression != 7 {
+        return Some((0, 0));
+    }
+    let (w, h) = d.chunk_dimensions();
+    let samples = if planar(&mut d) { 1 } else { d.find_tag_unsigned::<u64>(Tag::SamplesPerPixel).ok()?.unwrap_or(1) };
+    let chunk_type = d.get_chunk_type();
+    // A strip may declare more rows than the image has.
+    let h = match chunk_type {
+        ChunkType::Strip => h.min(d.dimensions().ok()?.1),
+        ChunkType::Tile => h,
+    };
+    let tables = d.image_ifd().find_entry(Tag::JPEGTables).map_or(0, |entry| entry.count());
+    // The decoder reads the JPEGTables without their first and last two bytes, followed by each
+    // chunk after its first two bytes. The tables are read where the file holds them, without a
+    // copy; tables of another field type, or that run past the end of the file, can't be read.
+    let table_bytes = match last_entry(bytes, 347) {
+        None => &[][..],
+        Some((1 | 7, count, at)) => bytes.get(at..at.checked_add(usize::try_from(count).ok()?)?)?,
+        Some(_) => return None,
+    };
+    let table_part = table_bytes.get(2..table_bytes.len().saturating_sub(2)).unwrap_or_default();
+    let offsets = d.get_tag_u64_vec(match chunk_type {
+        ChunkType::Strip => Tag::StripOffsets,
+        ChunkType::Tile => Tag::TileOffsets,
+    });
+    let mut steps = 0u64;
+    let mut components = None::<u8>;
+    for at in offsets.ok()? {
+        let part = usize::try_from(at).ok().and_then(|at| bytes.get(at.checked_add(2)?..)).unwrap_or_default();
+        if let Some(n) = jpeg_coefficient_components([table_part, part], &mut steps)? {
+            components = Some(components.map_or(n, |c| c.max(n)));
+        }
+    }
+    let decoded = u64::from(w).checked_mul(u64::from(h))?.checked_mul(samples)?;
+    let pad = |n: u32| u64::from(n).div_ceil(32) * 32;
+    let coefficients = match components {
+        Some(n) => (pad(w) * pad(h)).checked_mul(2 * u64::from(n).max(samples))?,
+        None => 0,
+    };
+    Some((decoded.checked_add(coefficients)?, compressed.checked_add(tables)?))
+}
+
+/// The frame's component count when the JPEG decoder keeps coefficients for the whole image: a
+/// progressive frame, or a sequential one whose first scan carries fewer components than the
+/// frame. `Some(None)` for an interleaved sequential frame and for headers without a frame and a
+/// scan. The JPEG is the bytes after its start-of-image marker, `parts[0]` followed by `parts[1]`,
+/// read as [`jpeg_frames`] reads them; `None` when `steps` runs past [`MAX_JPEG_HEADER_STEPS`].
+fn jpeg_coefficient_components(parts: [&[u8]; 2], steps: &mut u64) -> Option<Option<u8>> {
+    let byte = |i: usize| match i.checked_sub(parts[0].len()) {
+        None => parts[0].get(i).copied(),
+        Some(j) => parts[1].get(j).copied(),
+    };
+    let u16_at = |i: usize| Some(u16::from_be_bytes([byte(i)?, byte(i.checked_add(1)?)?]));
+    let mut p = 0usize;
+    // The frame's components, and whether it is progressive.
+    let mut frame = None::<(u8, bool)>;
+    loop {
+        *steps += 1;
+        if *steps > MAX_JPEG_HEADER_STEPS {
+            return None;
+        }
+        let Some(b) = byte(p) else { return Some(None) };
+        p += 1;
+        if b != 0xFF {
+            continue;
+        }
+        while matches!(byte(p), Some(0xFF | 0)) {
+            p += 1;
+            *steps += 1;
+            if *steps > MAX_JPEG_HEADER_STEPS {
+                return None;
+            }
+        }
+        let Some(marker) = byte(p) else { return Some(None) };
+        p += 1;
+        if marker == 0xD9 {
+            return Some(None);
+        }
+        if marker == 0xDA {
+            // Length (2 bytes), then the number of components in the scan.
+            let (Some((components, progressive)), Some(scan)) = (frame, byte(p.saturating_add(2))) else { return Some(None) };
+            return Some((progressive || scan < components).then_some(components));
+        }
+        let Some(len) = u16_at(p) else { return Some(None) };
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF)
+            && let Some(components) = byte(p.saturating_add(7))
+        {
+            frame = Some((components, matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE)));
+        }
+        if len < 2 {
+            return Some(None);
+        }
+        p = p.saturating_add(usize::from(len));
+    }
+}
+
+/// The largest declared strip or tile length of an uncompressed TIFF's first image, clamped to
+/// the file's length; zero for other compressions. Compression 1 and an absent tag are uncompressed.
+/// `tiff` checks this length against its intermediate limit even though it streams these bytes
+/// into its output without allocating a chunk buffer.
+pub fn tiff_uncompressed_chunk_bytes(bytes: &[u8]) -> Option<u64> {
+    let (compression, largest) = tiff_chunk_bytes(&mut tiff_decoder(bytes)?, bytes.len() as u64)?;
+    Some(if compression == 1 { largest } else { 0 })
+}
+
+/// The first directory's compression and largest declared chunk length, at most `file_len`.
+fn tiff_chunk_bytes(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>, file_len: u64) -> Option<(u16, u64)> {
+    use tiff::decoder::ChunkType;
+    use tiff::tags::Tag;
+    let compression = d.find_tag_unsigned::<u16>(Tag::Compression).ok()?.unwrap_or(1);
+    let tag = match d.get_chunk_type() {
+        ChunkType::Strip => Tag::StripByteCounts,
+        ChunkType::Tile => Tag::TileByteCounts,
+    };
+    Some((compression, d.get_tag_u64_vec(tag).ok()?.into_iter().max()?.min(file_len)))
+}
+
+/// The ICC profile of TIFF `bytes`' first image (tag 34675), up to [`MAX_TIFF_ICC`] bytes whatever
+/// the size of the image; `None` for other images, TIFFs without one and a longer one.
 pub fn tiff_icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
     let (_, mut d) = tiff(bytes)?;
     tiff_icc(&mut d)
 }
 
+/// The byte length of a supported ICC tag, without reading its payload.
+fn tiff_icc_len(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<u64> {
+    use tiff::tags::{Tag, Type};
+    let ifd = d.image_ifd();
+    let entry = ifd.find_entry(Tag::IccProfile)?;
+    (matches!(entry.field_type(), Type::UNDEFINED | Type::BYTE) && (1..=MAX_TIFF_ICC).contains(&entry.count())).then_some(entry.count())
+}
+
+/// The bytes in TIFF `bytes`' supported ICC profile, without materializing the tag. `None`
+/// for other images, absent or invalid tags, and profiles over the supported size limit.
+pub fn tiff_icc_profile_len(bytes: &[u8]) -> Option<u64> {
+    let (_, mut d) = tiff(bytes)?;
+    tiff_icc_len(&mut d)
+}
+
+/// [`tiff_icc_profile_len`] when the profile's bytes lie within the file: held in the entry
+/// itself (four bytes or fewer), or at an offset where all of them can be read. The decoder uses
+/// the last ICCProfile entry of the first directory, so its offset is read from that entry.
+/// `None` for a profile that [`tiff_icc_profile_len`] does not give and for one that runs past
+/// the end of the file.
+pub fn tiff_icc_profile_stored_len(bytes: &[u8]) -> Option<u64> {
+    let len = tiff_icc_profile_len(bytes)?;
+    let (_, _, at) = last_entry(bytes, 34675)?;
+    (u64::try_from(at).ok()?.checked_add(len)? <= bytes.len() as u64).then_some(len)
+}
+
+/// The last entry of `tag` in the first directory of TIFF `bytes` whose field type the decoder
+/// knows, which is the entry the decoder keeps: its field type, its number of values, and where
+/// its values are (in the entry when they fit in its last four bytes, otherwise where those bytes
+/// point). `None` without one, and for bytes that aren't a TIFF (a BigTIFF included).
+fn last_entry(bytes: &[u8], tag: u16) -> Option<(u16, u64, usize)> {
+    let le = bytes.starts_with(b"II*\0");
+    if !le && !bytes.starts_with(b"MM\0*") {
+        return None;
+    }
+    let u16_at = |at: usize| -> Option<u16> {
+        let b: [u8; 2] = bytes.get(at..at.checked_add(2)?)?.try_into().ok()?;
+        Some(if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        let b: [u8; 4] = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        Some(if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+    };
+    // The bytes one value of each field type takes; 0 for types the decoder doesn't know.
+    let width_of = |ty: u16| -> u64 {
+        match ty {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 | 13 => 4,
+            5 | 10 | 12 | 16..=18 => 8,
+            _ => 0,
+        }
+    };
+    let ifd = usize::try_from(u32_at(4)?).ok()?;
+    let mut found = None;
+    for i in 0..usize::from(u16_at(ifd)?) {
+        let e = ifd.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
+        let (Some(t), Some(ty), Some(count)) = (u16_at(e), u16_at(e.checked_add(2)?), u32_at(e.checked_add(4)?)) else { break };
+        if t != tag || width_of(ty) == 0 {
+            continue;
+        }
+        let count = u64::from(count);
+        let value = e.checked_add(8)?;
+        let at = if width_of(ty).checked_mul(count).is_some_and(|n| n <= 4) { value } else { usize::try_from(u32_at(value)?).ok()? };
+        found = Some((ty, count, at));
+    }
+    found
+}
+
 /// The ICC profile of a JPEG, put together from all its numbered `ICC_PROFILE` APP2 segments;
 /// `None` without one.
 fn jpeg_icc(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), DecoderOptions::default());
-    d.decode_headers().ok()?;
-    d.icc_profile().filter(|icc| !icc.is_empty())
+    craft_image_codecs::jpeg_inks::jpeg_icc_profile(bytes)
+}
+
+#[cfg(test)]
+const ICC_SEGMENT: &[u8; 12] = b"ICC_PROFILE\0";
+
+/// JPEG `bytes` carrying `icc` in place of the ICC profile they carry, if any: every
+/// `ICC_PROFILE` APP2 segment before the scan taken out, `icc` written as numbered APP2 segments
+/// after the leading application segments, and the other segments and the scan as they are. `None`
+/// for bytes whose segments before the scan can't be read, an empty `icc`, and one longer than 255
+/// segments hold.
+pub fn jpeg_with_icc(bytes: &[u8], icc: &[u8]) -> Option<Vec<u8>> {
+    craft_image_codecs::jpeg_inks::jpeg_with_icc(bytes, icc)
+}
+
+/// JPEG `bytes` without the ICC profile they carry: every `ICC_PROFILE` APP2 segment before the
+/// scan taken out, and the other segments and the scan as they are. `None` for bytes whose
+/// segments before the scan can't be read.
+pub fn jpeg_without_icc(bytes: &[u8]) -> Option<Vec<u8>> {
+    craft_image_codecs::jpeg_inks::jpeg_without_icc(bytes)
 }
 
 /// `icc` when it is a profile of CMYK colors, which the samples of a CMYK image are in.
@@ -651,21 +874,116 @@ struct CmykSource {
     icc: Option<Vec<u8>>,
 }
 
+/// Does any directory in TIFF `bytes` declare an ICC, XMP, Photoshop or descriptive text tag
+/// whose payload exceeds [`MAX_TIFF_ICC`] (individually or combined)? Checked before
+/// `craft_image_codecs` opens the file so its metadata reader cannot allocate oversized payloads
+/// for a small raster.
+fn oversized_tiff_metadata(bytes: &[u8]) -> bool {
+    let le = bytes.starts_with(b"II");
+    let big = match bytes.get(..4) {
+        Some(b"II*\0" | b"MM\0*") => false,
+        Some(b"II+\0" | b"MM\0+") => true,
+        _ => return false,
+    };
+    let u16_at = |at: usize| -> Option<u16> {
+        let b: [u8; 2] = bytes.get(at..at.checked_add(2)?)?.try_into().ok()?;
+        Some(if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        let b: [u8; 4] = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        Some(if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+    };
+    let u64_at = |at: usize| -> Option<u64> {
+        let b: [u8; 8] = bytes.get(at..at.checked_add(8)?)?.try_into().ok()?;
+        Some(if le { u64::from_le_bytes(b) } else { u64::from_be_bytes(b) })
+    };
+    let word_len: usize = if big { 8 } else { 4 };
+    let word = |at: usize| if big { u64_at(at) } else { u32_at(at).map(u64::from) };
+    let width_of = |ty: u16| -> u64 {
+        match ty {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 | 13 => 4,
+            5 | 10 | 12 | 16..=18 => 8,
+            _ => 1,
+        }
+    };
+    let Some(mut ifd) = word(if big { 8 } else { 4 }).and_then(|o| usize::try_from(o).ok()) else {
+        return false;
+    };
+    const MAX_IFD_SCAN: usize = 4096;
+    let mut seen = Vec::new();
+    let mut total = 0u64;
+    for _ in 0..MAX_IFD_SCAN {
+        if ifd == 0 || seen.contains(&ifd) {
+            return false;
+        }
+        seen.push(ifd);
+        let Some(entries) = (if big { u64_at(ifd) } else { u16_at(ifd).map(u64::from) }) else {
+            return false;
+        };
+        let Ok(count) = usize::try_from(entries) else {
+            return true;
+        };
+        if count > MAX_IFD_SCAN {
+            return true;
+        }
+        let Some(first) = ifd.checked_add(if big { 8 } else { 2 }) else {
+            return false;
+        };
+        let entry_len = 4 + 2 * word_len;
+        for i in 0..count {
+            let Some(e) = i.checked_mul(entry_len).and_then(|d| first.checked_add(d)) else {
+                return false;
+            };
+            let (Some(tag), Some(ty), Some(tag_count)) = (u16_at(e), e.checked_add(2).and_then(u16_at), e.checked_add(4).and_then(word)) else {
+                return false;
+            };
+            if matches!(tag, 270 | 271 | 272 | 305 | 306 | 315 | 700 | 33432 | 34377 | 34675 | 37724) {
+                let payload = tag_count.saturating_mul(width_of(ty));
+                total = total.saturating_add(payload);
+                if payload > MAX_TIFF_ICC || total > MAX_TIFF_ICC {
+                    return true;
+                }
+            }
+        }
+        let Some(next_at) = count.checked_mul(entry_len).and_then(|d| first.checked_add(d)) else {
+            return false;
+        };
+        let Some(next) = word(next_at).and_then(|o| usize::try_from(o).ok()) else {
+            return false;
+        };
+        ifd = next;
+    }
+    ifd != 0 && !seen.contains(&ifd)
+}
+
 /// The samples of CMYK TIFF `bytes` (8 or 16 bits), their inks together or one plane per ink, with
 /// the TIFF's CMYK ICC profile; `None` for other images, CMYK ones with alpha, ones larger than
-/// [`MAX_CMYK_PIXELS`], and, before any decoding, ones with more than [`MAX_EXTRA_SAMPLES_PIXEL`]
-/// samples a pixel (their SamplesPerPixel), ones whose samples aren't unsigned integers (a
-/// SampleFormat other than 1) and ones whose samples with the row the decoder reads each strip or
-/// tile into ([`row_buffer`]) take more than [`crate::MAX_RASTER_ALLOC`].
+/// [`MAX_CMYK_PIXELS`], truncated ones, and ones whose samples take more than
+/// [`crate::MAX_RASTER_ALLOC`].
 fn tiff_source(bytes: &[u8]) -> Option<CmykSource> {
-    let (kind, mut d) = tiff(bytes)?;
-    if !cmyk_inks(kind, &mut d) {
+    if !is_tiff(bytes) || oversized_tiff(bytes).is_some() || oversized_tiff_metadata(bytes) {
         return None;
     }
-    let (width, height) = d.dimensions().ok()?;
-    let n = usize::try_from(pixels(width, height)?).ok()?;
-    let icc = cmyk_icc(tiff_icc(&mut d));
-    let samples = read_samples_at_depth(&mut d, n, 4)?;
+    let limits =
+        craft_image_codecs::Limits { max_pixels: MAX_CMYK_PIXELS, max_alloc: crate::MAX_RASTER_ALLOC, ..craft_image_codecs::Limits::default() };
+    let opts = craft_image_codecs::DecodeOptions { limits, keep_orientation: true };
+    // Header and metadata readers use IFD0; keep samples on the same page.
+    let mut img = craft_image_codecs::decode_tiff_page(bytes, 0, &opts).ok()?;
+    if img.layout() != craft_image_codecs::ChannelLayout::Cmyk
+        || img.warnings.iter().any(|w| matches!(w, craft_image_codecs::DecodeWarning::Truncated { .. }))
+    {
+        return None;
+    }
+    let (width, height) = img.dimensions();
+    pixels(width, height)?;
+    let icc = cmyk_icc(img.icc.take()).filter(|p| p.len() <= MAX_TIFF_ICC as usize);
+    let samples = match img.sample_type() {
+        craft_image_codecs::SampleType::U8 => Samples::Eight(img.into_data()),
+        craft_image_codecs::SampleType::U16 => Samples::Sixteen(img.to_u16_samples()?),
+        _ => return None,
+    };
     Some(CmykSource { width, height, samples, icc })
 }
 
@@ -680,57 +998,24 @@ fn jpeg_source(bytes: &[u8]) -> Option<CmykSource> {
 /// above 0, and carrying `icc` as tag 34675 (ICCProfile, of type UNDEFINED); `None` when it can't be
 /// written.
 fn write_cmyk_tiff(width: u32, height: u32, samples: SampleSlice<'_>, ppi: Option<(f64, f64)>, icc: Option<&[u8]>) -> Option<Vec<u8>> {
-    use tiff::encoder::colortype::{CMYK8, CMYK16, ColorType};
-    use tiff::encoder::{Compression, ImageEncoder, Rational, TiffEncoder, TiffKind, compression::DeflateLevel};
-    use tiff::tags::{ResolutionUnit, Tag};
-    fn tags<W: std::io::Write + std::io::Seek, C: ColorType, K: TiffKind>(
-        img: &mut ImageEncoder<'_, W, C, K>,
-        ppi: Option<(f64, f64)>,
-        icc: Option<&[u8]>,
-    ) -> Option<()> {
-        if let Some((x, y)) = ppi.filter(|(x, y)| [x, y].iter().all(|v| v.is_finite() && **v > 0.0)) {
-            // Ten-thousandths of a pixel per inch.
-            let r = |v: f64| Rational { n: (v * 10_000.0).round() as u32, d: 10_000 };
-            img.encoder().write_tag(Tag::XResolution, r(x)).ok()?;
-            img.encoder().write_tag(Tag::YResolution, r(y)).ok()?;
-            img.encoder().write_tag(Tag::ResolutionUnit, ResolutionUnit::Inch).ok()?;
-        }
-        if let Some(icc) = icc {
-            img.encoder().write_tag(Tag::IccProfile, Undefined(icc)).ok()?;
-        }
-        Some(())
-    }
-    let mut out = Cursor::new(Vec::new());
-    let mut enc = TiffEncoder::new(&mut out).ok()?.with_compression(Compression::Deflate(DeflateLevel::Balanced));
-    match samples {
-        SampleSlice::Eight(data) => {
-            let mut img = enc.new_image::<CMYK8>(width, height).ok()?;
-            tags(&mut img, ppi, icc)?;
-            img.write_data(data).ok()?;
-        }
-        SampleSlice::Sixteen(data) => {
-            let mut img = enc.new_image::<CMYK16>(width, height).ok()?;
-            tags(&mut img, ppi, icc)?;
-            img.write_data(data).ok()?;
-        }
-    }
-    Some(out.into_inner())
-}
-
-/// Bytes written as a TIFF field of type UNDEFINED, the type of an embedded ICC profile.
-struct Undefined<'a>(&'a [u8]);
-
-impl tiff::encoder::TiffValue for Undefined<'_> {
-    const BYTE_LEN: u8 = 1;
-    const FIELD_TYPE: tiff::tags::Type = tiff::tags::Type::UNDEFINED;
-
-    fn count(&self) -> usize {
-        self.0.len()
-    }
-
-    fn data(&self) -> std::borrow::Cow<'_, [u8]> {
-        std::borrow::Cow::Borrowed(self.0)
-    }
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, TiffCompression, encode};
+    let mut img = match samples {
+        SampleSlice::Eight(data) => Image::from_u8(width, height, ChannelLayout::Cmyk, data.to_vec()).ok()?,
+        SampleSlice::Sixteen(data) => Image::from_u16(width, height, ChannelLayout::Cmyk, data).ok()?,
+    };
+    img.icc = icc.map(<[u8]>::to_vec);
+    let dpi = ppi
+        .filter(|(x, y)| [x, y].iter().all(|v| v.is_finite() && **v > 0.0))
+        .map(|(x, y)| (x as f32, y as f32))
+        .filter(|(x, y)| *x > 0.0 && *y > 0.0);
+    img.meta.dpi = dpi;
+    let opts = EncodeOptions {
+        tiff_compression: TiffCompression::Deflate,
+        embed_icc: icc.is_some(),
+        embed_metadata: dpi.is_some(),
+        ..EncodeOptions::default()
+    };
+    encode(&img, Format::Tiff, &opts).ok()
 }
 
 impl ImageBlob {
@@ -743,6 +1028,14 @@ impl ImageBlob {
     /// inch) when it is given and both are finite and above 0.
     pub fn cmyk_tiff_at(inks: &Inks, ppi: Option<(f64, f64)>) -> Option<Self> {
         let tiff = write_cmyk_tiff(inks.width, inks.height, SampleSlice::Eight(&inks.data), ppi, None)?;
+        Some(Self::new("image/tiff", tiff))
+    }
+
+    /// [`ImageBlob::cmyk_tiff`], carrying `icc` as tag 34675 (ICCProfile) when it is a profile of
+    /// CMYK colors; any other profile is left out. The caller checks the rest of the profile.
+    pub fn cmyk_tiff_with_icc(inks: &Inks, icc: Option<&[u8]>) -> Option<Self> {
+        let icc = icc.filter(|icc| icc_color_space(icc) == Some(*b"CMYK"));
+        let tiff = write_cmyk_tiff(inks.width, inks.height, SampleSlice::Eight(&inks.data), None, icc)?;
         Some(Self::new("image/tiff", tiff))
     }
 
@@ -762,10 +1055,7 @@ impl ImageBlob {
     pub fn header_size(&self) -> Option<(u32, u32)> {
         let bytes = self.bytes.as_slice();
         if bytes.starts_with(&[0xFF, 0xD8]) {
-            let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), DecoderOptions::default());
-            d.decode_headers().ok()?;
-            let (w, h) = d.dimensions()?;
-            return Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?));
+            return craft_image_codecs::jpeg_inks::jpeg_dimensions(bytes);
         }
         tiff(bytes).and_then(|(_, mut d)| d.dimensions().ok())
     }
@@ -797,25 +1087,54 @@ impl ImageBlob {
     /// on it, clipped to the image, as C, M, Y and K bytes. `None` outside the image and for images
     /// [`Self::cmyk`] doesn't read. The inks of the last CMYK image are kept for the next sample
     /// (the Eyedropper samples one image click after click), as [`Self::sample_object`] keeps its
-    /// pixels.
+    /// pixels. These are the stored inks, including when alpha is associated.
     pub fn sample_cmyk_object(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
+        self.sample_cmyk_with_alpha(x, y, object, size, false)
+    }
+
+    /// Like [`Self::sample_cmyk_object`], with associated alpha divided out for Image Trace.
+    /// Opaque images share their cached inks with the Eyedropper; alpha-bearing images keep separate buffers.
+    pub fn sample_straight_cmyk_object(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
+        self.sample_cmyk_with_alpha(x, y, object, size, true)
+    }
+
+    fn sample_cmyk_with_alpha(&self, x: f64, y: f64, object: (u32, u32), size: u32, straight: bool) -> Option<[u8; 4]> {
         thread_local! {
-            static LAST: std::cell::RefCell<Option<(String, Arc<Inks>)>> = const { std::cell::RefCell::new(None) };
+            static LAST: std::cell::RefCell<InkSampleCache> = const { std::cell::RefCell::new(InkSampleCache([None, None])) };
         }
-        if !self.is_cmyk() {
+        if !x.is_finite() || !y.is_finite() || !self.is_cmyk() {
             return None;
         }
-        let key = self.content_key();
-        let inks = LAST.with_borrow_mut(|last| match last {
-            Some((k, inks)) if *k == key => Some(inks.clone()),
-            _ => {
-                let inks = Arc::new(self.cmyk()?);
-                *last = Some((key, inks.clone()));
-                Some(inks)
-            }
-        })?;
+        let inks = LAST.with_borrow_mut(|cache| cache.get(self, straight))?;
         let k = |n: u32, of: u32| n as f64 / of.max(1) as f64;
         sample_inks(&inks, x * k(inks.width, object.0), y * k(inks.height, object.1), size)
+    }
+}
+
+/// The latest stored and straight samples. Only an opaque decode can populate both slots.
+struct InkSampleCache([Option<(String, Arc<Inks>)>; 2]);
+
+impl InkSampleCache {
+    fn get(&mut self, blob: &ImageBlob, straight: bool) -> Option<Arc<Inks>> {
+        let key = blob.content_key();
+        let slot = usize::from(straight);
+        if let Some((_, inks)) = self.0[slot].as_ref().filter(|(k, _)| *k == key) {
+            return Some(Arc::clone(inks));
+        }
+        let inks = if straight {
+            match extra_samples_tiff_inks(&blob.bytes).ok()? {
+                Some((inks, _)) => Arc::new(inks),
+                None => {
+                    let stored = self.get(blob, false)?;
+                    self.0[1] = Some((key, Arc::clone(&stored)));
+                    return Some(stored);
+                }
+            }
+        } else {
+            Arc::new(blob.cmyk()?)
+        };
+        self.0[slot] = Some((key, Arc::clone(&inks)));
+        Some(inks)
     }
 }
 
@@ -843,30 +1162,11 @@ fn sample_inks(inks: &Inks, x: f64, y: f64, size: u32) -> Option<[u8; 4]> {
 /// The ink amounts of a four-component JPEG (its samples inverted back; YCCK converted to CMYK
 /// first, as JPEG readers do).
 fn jpeg_inks(bytes: &[u8]) -> Option<Inks> {
-    let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), DecoderOptions::default());
-    d.decode_headers().ok()?;
-    let space = d.input_colorspace()?;
-    if d.info()?.components != 4 || !matches!(space, ColorSpace::CMYK | ColorSpace::YCCK) {
-        return None;
-    }
-    let (w, h) = d.dimensions()?;
-    let (w, h) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
-    pixels(w, h)?;
-    d.set_options(DecoderOptions::default().jpeg_set_out_colorspace(space));
-    let mut data = d.decode().ok()?;
-    for p in data.as_chunks_mut::<4>().0 {
-        if space == ColorSpace::YCCK {
-            let [y, cb, cr] = [p[0], p[1], p[2]].map(f32::from);
-            // libjpeg's YCCK → CMYK: the complement of the YCbCr colour's RGB.
-            p[0] = (434.456 - y - 1.402 * cr).clamp(0.0, 255.0) as u8;
-            p[1] = (119.541 - y + 0.344 * cb + 0.714 * cr).clamp(0.0, 255.0) as u8;
-            p[2] = (481.816 - y - 1.772 * cb).clamp(0.0, 255.0) as u8;
-        }
-        for v in p.iter_mut() {
-            *v = 255 - *v;
-        }
-    }
-    Inks::new(w, h, data)
+    let limits =
+        craft_image_codecs::Limits { max_pixels: MAX_CMYK_PIXELS, max_alloc: crate::MAX_RASTER_ALLOC, ..craft_image_codecs::Limits::default() };
+    let image = craft_image_codecs::jpeg_inks::decode_jpeg_inks(bytes, &limits).ok()?;
+    let (w, h) = image.dimensions();
+    Inks::new(w, h, image.into_data())
 }
 
 /// The ink amounts of a CMYK TIFF (16-bit samples to 8 bits), its inks stored together or one plane
@@ -875,6 +1175,15 @@ fn jpeg_inks(bytes: &[u8]) -> Option<Inks> {
 /// aren't unsigned integers, or samples that with the decoder's row take more than
 /// [`crate::MAX_RASTER_ALLOC`].
 fn tiff_inks(bytes: &[u8]) -> Option<Inks> {
+    if let Some(source) = tiff_source(bytes) {
+        let data = match source.samples {
+            Samples::Eight(v) => v,
+            Samples::Sixteen(v) => v.into_iter().map(|s| u8::try_from((u32::from(s) + 128) / 257).unwrap_or(u8::MAX)).collect(),
+        };
+        return Inks::new(source.width, source.height, data);
+    }
+    // A CMYK TIFF whose alpha follows another extra sample (e.g. ExtraSamples [0, 1]) is given
+    // ColorType::CMYK by the `tiff` crate, so ImageBlob::is_cmyk() is true and its inks are kept.
     let (kind, mut d) = tiff(bytes)?;
     let (w, h) = d.dimensions().ok()?;
     if !matches!(kind, tiff::ColorType::CMYK(8 | 16)) {
@@ -939,6 +1248,28 @@ pub fn turned_cmyk(bytes: &[u8], orientation: image::metadata::Orientation, ppi:
 /// reads each strip or tile into and the RGBA pixels, take more than [`crate::MAX_RASTER_ALLOC`];
 /// those are refused from the file's tags, before any decoding.
 pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3]) -> Option<image::RgbaImage> {
+    let (w, h, rgba, _) = extra_samples_tiff_pixels(bytes, rgb, false)?;
+    image::RgbaImage::from_raw(w, h, rgba)
+}
+
+/// CMYK TIFF extra samples decoded as straight 8-bit inks and a separate alpha plane.
+/// Uses the same alpha selection, unpremultiplication and allocation limits as the RGBA reader.
+/// Returns `Ok(None)` for images without CMYK alpha and an error when named alpha cannot be read.
+pub fn extra_samples_tiff_inks(bytes: &[u8]) -> Result<Option<(Inks, Vec<u8>)>, &'static str> {
+    let Some(mut d) = tiff_decoder(bytes) else { return Ok(None) };
+    let extras = extra_samples(&mut d);
+    let cmyk = d.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation).ok().flatten() == Some(5);
+    let alpha = extras.iter().any(|e| matches!(e, 1 | 2)) || (extras.is_empty() && matches!(d.colortype(), Ok(tiff::ColorType::CMYKA(_))));
+    if !cmyk || !alpha {
+        return Ok(None);
+    }
+    let (w, h, inks, alpha) = extra_samples_tiff_pixels(bytes, |_| [0.0; 3], true).ok_or("could not decode CMYK alpha samples")?;
+    Ok(Some((Inks::new(w, h, inks).ok_or("invalid CMYK alpha dimensions")?, alpha)))
+}
+
+type ExtraPixels = (u32, u32, Vec<u8>, Vec<u8>);
+
+fn extra_samples_tiff_pixels(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3], keep_inks: bool) -> Option<ExtraPixels> {
     use tiff::tags::Tag;
     let mut d = tiff_decoder(bytes)?;
     // The decoder gives no color type to a CMYK file that has six or more samples besides the
@@ -961,6 +1292,7 @@ pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3])
         _ => return None,
     };
     let n = usize::try_from(pixels(w, h)?).ok()?;
+    let output = if keep_inks { 5 } else { 4 };
     // The decoder gives a CMYK pixel its inks and at most one extra sample, and doesn't read
     // white-is-zero gray with extra samples: those are read as black-is-zero gray, every sample.
     let given = kind.map_or(0, |k| usize::from(k.num_samples()));
@@ -968,12 +1300,16 @@ pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3])
         let mut d = tiff::decoder::Decoder::new(as_black_is_zero(bytes)?).ok()?;
         let tiff::ColorType::Multiband { bit_depth: bits @ (8 | 16), num_samples } = d.colortype().ok()? else { return None };
         let samples = usize::from(num_samples);
-        (decode_samples(&mut with_room(d, bytes.len(), n, samples, bits)?, n, samples)?, samples)
+        (decode_samples(&mut with_output_room(d, bytes.len(), n, samples, bits, output)?, n, samples)?, samples)
     } else {
-        (decode_samples(&mut with_room(d, bytes.len(), n, given, kind?.bit_depth())?, n, given)?, given)
+        (decode_samples(&mut with_output_room(d, bytes.len(), n, given, kind?.bit_depth(), output)?, n, given)?, given)
     };
     // (the alpha's sample in a pixel, is it associated?), when the pixel has that sample.
-    let alpha = alpha.map(|(i, associated)| (colour + i, associated)).filter(|(at, _)| *at < samples);
+    let alpha = alpha.map(|(i, associated)| (colour + i, associated));
+    if keep_inks && alpha.is_some_and(|(at, _)| at >= samples) {
+        return None;
+    }
+    let alpha = alpha.filter(|(at, _)| *at < samples);
     // Sample `i` of the image, 0..1.
     let level_at = |i: usize| match &data {
         Samples::Eight(v) => v.get(i).map(|&s| f32::from(s) / 255.0),
@@ -985,6 +1321,7 @@ pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3])
         Samples::Sixteen(v) => v.get(i).map(|&s| u8::try_from((u32::from(s) + 128) / 257).unwrap_or(u8::MAX)),
     };
     let mut out = Vec::with_capacity(n.checked_mul(4)?);
+    let mut alphas = Vec::with_capacity(if keep_inks { n } else { 0 });
     for first in (0..n).map(|p| p * samples) {
         let (opacity, a) = match alpha {
             Some((at, _)) => (byte_at(first + at).unwrap_or(u8::MAX), level_at(first + at).unwrap_or(1.0)),
@@ -999,6 +1336,11 @@ pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3])
                 _ => v,
             }
         };
+        if keep_inks {
+            out.extend([level(0), level(1), level(2), level(3)].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+            alphas.push(opacity);
+            continue;
+        }
         let [r, g, b] = match colour {
             4 => rgb([level(0), level(1), level(2), level(3)]),
             _ if photometric == Some(0) => [1.0 - level(0); 3],
@@ -1007,7 +1349,7 @@ pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3])
         out.extend([r, g, b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
         out.push(opacity);
     }
-    image::RgbaImage::from_raw(w, h, out)
+    Some((w, h, out, alphas))
 }
 
 /// Why a TIFF compressed with CCITT Group 3 wasn't read ([`group3_tiff_rgba`]).
@@ -1018,9 +1360,20 @@ pub enum Group3Error {
     TooLarge { w: u32, h: u32 },
     /// A strip or tile ends before its last row or can't be decoded (it holds a code the decoder
     /// doesn't read, such as T.4's uncompressed mode, or a row of the wrong width), or a tile is
-    /// larger than [`crate::MAX_RASTER_ALLOC`] allows as RGBA.
-    #[error("could not decode image: {0}")]
-    Damaged(hayro_ccitt::DecodeError),
+    /// larger than [`crate::MAX_RASTER_ALLOC`] allows as RGBA, or is wider than
+    /// [`craft_stream_codecs::MAX_CCITT_COLUMNS`].
+    #[error("could not decode image: {}", damage(*.0))]
+    Damaged(craft_stream_codecs::CcittErrorKind),
+}
+
+/// What went wrong in a Group 3 strip or tile, as [`Group3Error::Damaged`] says it.
+fn damage(kind: craft_stream_codecs::CcittErrorKind) -> &'static str {
+    use craft_stream_codecs::CcittErrorKind as K;
+    match kind {
+        K::UnexpectedEof => "unexpected end of input",
+        K::Overflow => "arithmetic overflow in position calculation",
+        K::InvalidData => "invalid CCITT code sequence",
+    }
 }
 
 /// The pixels of a 1-bit TIFF compressed with CCITT Group 3, which the image decoder doesn't read,
@@ -1035,7 +1388,7 @@ pub enum Group3Error {
 /// an error when the pixels would take more than [`crate::MAX_RASTER_ALLOC`] as RGBA, a tile is
 /// larger than that allowance, or a strip or tile can't be decoded or ends before its last row.
 pub fn group3_tiff_rgba(bytes: &[u8]) -> Option<Result<image::RgbaImage, Group3Error>> {
-    use hayro_ccitt::{DecodeError, DecodeSettings, DecoderContext, EncodingMode};
+    use craft_stream_codecs::{CcittErrorKind as DecodeError, CcittParams, decode_ccitt_raw};
     use tiff::tags::Tag;
     let (kind, mut d) = tiff(bytes)?;
     let compression = d.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten()?;
@@ -1054,12 +1407,8 @@ pub fn group3_tiff_rgba(bytes: &[u8]) -> Option<Result<image::RgbaImage, Group3E
     }
     let t4_options = d.find_tag_unsigned::<u32>(Tag::Unknown(292)).ok().flatten().unwrap_or(0);
     let lsb_first = d.find_tag_unsigned::<u16>(Tag::FillOrder).ok().flatten() == Some(2);
-    let encoding = if compression == 3 && t4_options & 1 != 0 {
-        // Each row's tag bit says how it is coded.
-        EncodingMode::Group3_2D { k: 2 }
-    } else {
-        EncodingMode::Group3_1D
-    };
+    // Each row's tag bit says how it is coded (K above 0), or every row is one-dimensional (K 0).
+    let k = if compression == 3 && t4_options & 1 != 0 { 2 } else { 0 };
     // The width and height of each strip or tile, and the tags of their offsets and byte counts.
     let tiled = d.get_chunk_type() == tiff::decoder::ChunkType::Tile;
     let (cw, ch, offsets, counts) = if tiled {
@@ -1093,76 +1442,54 @@ pub fn group3_tiff_rgba(bytes: &[u8]) -> Option<Result<image::RgbaImage, Group3E
         budget -= len;
         let data = bytes.get(start..start + len)?;
         let data: std::borrow::Cow<[u8]> = if lsb_first { data.iter().map(|b| b.reverse_bits()).collect() } else { data.into() };
-        let settings = DecodeSettings {
-            columns: cw,
-            // A tile is coded whole; the last strip only has the image's remaining rows.
-            rows: if tiled { ch } else { ch.min(h - y0) },
-            end_of_block: compression == 3,
+        // A tile is coded whole; the last strip only has the image's remaining rows.
+        let rows = if tiled { ch } else { ch.min(h - y0) };
+        let params = CcittParams {
+            k,
+            columns: i64::from(cw),
+            rows: i64::from(rows),
             end_of_line: compression == 3,
-            rows_are_byte_aligned: compression == 2,
-            encoding,
-            invert_black: false,
+            encoded_byte_align: compression == 2,
+            end_of_block: compression == 3,
+            // 1 bits are black runs, 0 bits white ones.
+            black_is_1: true,
         };
-        let mut rows = Rows { out: &mut gray, width: w, height: h, x0, y0, x: 0, y: 0, zero };
-        if let Err(e) = hayro_ccitt::decode(&data, &mut rows, &mut DecoderContext::new(settings)) {
+        let Ok(out) = decode_ccitt_raw(&data, &params, rows) else {
+            // Wider than the decoder reads.
+            return damaged(DecodeError::Overflow);
+        };
+        if let Some(e) = out.error {
             return damaged(e);
         }
         // The data ended, or six EOL codes came, before the strip's or tile's last row.
-        if rows.y < settings.rows {
+        if out.rows_decoded < rows {
             return damaged(DecodeError::UnexpectedEof);
         }
+        put_rows(&mut gray, (w, h), (x0, y0), cw, &out.data, zero);
     }
     let gray = image::GrayImage::from_raw(w, h, gray)?;
     Some(Ok(image::DynamicImage::ImageLuma8(gray).to_rgba8()))
 }
 
-/// Where a strip or tile of a Group 3 TIFF ([`group3_tiff_rgba`]) puts its decoded pixels: `out`
-/// holds the image's levels row by row, `width` × `height`, and the strip or tile starts at (`x0`,
-/// `y0`). Pixels past the image's right or bottom edge (a tile's padding) are dropped.
-struct Rows<'a> {
-    out: &'a mut [u8],
-    width: u32,
-    height: u32,
-    x0: u32,
-    y0: u32,
-    /// The next pixel in the strip or tile.
-    x: u64,
-    y: u32,
-    /// The level of a white run.
-    zero: u8,
-}
-
-impl Rows<'_> {
-    /// The next `n` pixels of the row, a white run's or a black run's.
-    fn run(&mut self, white: bool, n: u64) {
-        let level = if white { self.zero } else { u8::MAX - self.zero };
-        let row = u64::from(self.y0) + u64::from(self.y);
-        let left = u64::from(self.x0) + self.x;
-        let right = left.saturating_add(n).min(u64::from(self.width));
-        if row < u64::from(self.height) && left < right {
-            let at = row * u64::from(self.width);
-            if let (Ok(a), Ok(b)) = (usize::try_from(at + left), usize::try_from(at + right))
-                && let Some(px) = self.out.get_mut(a..b)
-            {
-                px.fill(level);
-            }
+/// The decoded rows `packed` of a strip or tile of a Group 3 TIFF ([`group3_tiff_rgba`]), `columns`
+/// wide, one bit a pixel (1 a black run's), put into `out`, the image's levels row by row, `size`
+/// (width, height), from (`x0`, `y0`): a 0 bit as `zero` (the level of a white run), a 1 bit as the
+/// other level. Pixels past the image's right or bottom edge (a tile's padding) are dropped.
+fn put_rows(out: &mut [u8], size: (u32, u32), (x0, y0): (u32, u32), columns: u32, packed: &[u8], zero: u8) {
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let (x0, y0, columns) = (x0 as usize, y0 as usize, columns as usize);
+    let stride = columns.div_ceil(8);
+    if stride == 0 {
+        return;
+    }
+    let across = columns.min(width.saturating_sub(x0));
+    for (y, row) in packed.chunks(stride).enumerate() {
+        let Some(at) = (y0 + y < height).then(|| (y0 + y) * width + x0) else { break };
+        let Some(px) = out.get_mut(at..at + across) else { break };
+        for (x, p) in px.iter_mut().enumerate() {
+            let black = row.get(x / 8).is_some_and(|b| b & (0x80 >> (x % 8)) != 0);
+            *p = if black { u8::MAX - zero } else { zero };
         }
-        self.x = self.x.saturating_add(n);
-    }
-}
-
-impl hayro_ccitt::Decoder for Rows<'_> {
-    fn push_pixel(&mut self, white: bool) {
-        self.run(white, 1);
-    }
-
-    fn push_pixel_chunk(&mut self, white: bool, chunk_count: u32) {
-        self.run(white, u64::from(chunk_count) * 8);
-    }
-
-    fn next_line(&mut self) {
-        self.y = self.y.saturating_add(1);
-        self.x = 0;
     }
 }
 
@@ -1269,6 +1596,11 @@ mod tests {
         // Associated: cyan 128 at an alpha of 256 (half cyan); K 255 at an alpha of 511 (about half K).
         let premultiplied = [128, 0, 0, 0, 256, 0, 0, 0, 255, 511];
         assert_eq!(read(1, &premultiplied), [128, 255, 255, 1, 128, 128, 128, 2], "divided by the 16-bit alpha");
+        let (associated, alpha) = extra_samples_tiff_inks(&extra_tiff::<Cmyka16>(1, &premultiplied)).unwrap().unwrap();
+        let (straight, straight_alpha) = extra_samples_tiff_inks(&extra_tiff::<Cmyka16>(2, &premultiplied)).unwrap().unwrap();
+        assert!(associated.data[0] > straight.data[0] && associated.data[7] > straight.data[7], "inks are divided by alpha before rounding");
+        assert_eq!(alpha, straight_alpha, "association changes inks, not opacity");
+        assert_eq!(alpha, read(1, &premultiplied).as_chunks::<4>().0.iter().map(|p| p[3]).collect::<Vec<_>>());
     }
 
     /// 16-bit gray with alpha converts at 16 bits as well.
@@ -1609,7 +1941,7 @@ mod tests {
     fn a_tiff_whose_decode_with_its_rgba_takes_more_than_the_allowance_is_refused() {
         let side = 8192u32;
         let n = usize::try_from(u64::from(side) * u64::from(side)).unwrap();
-        assert_eq!(u64::try_from(n).unwrap(), MAX_CMYK_PIXELS);
+        assert!(u64::try_from(n).unwrap() <= MAX_CMYK_PIXELS);
         let max = usize::try_from(crate::MAX_RASTER_ALLOC).unwrap();
         // One sample fewer than fills the allowance: the samples alone fit.
         let per = max / n - 1;
@@ -1624,6 +1956,17 @@ mod tests {
         let planar = gray_tiff(side, side, u16::try_from(half).unwrap(), true);
         let decoder = tiff::decoder::Decoder::new(Cursor::new(&planar[..])).unwrap();
         assert!(with_room(decoder, planar.len(), n, half, 8).is_none(), "one plane per sample: refused");
+    }
+
+    #[test]
+    fn cmyk_alpha_plane_counts_in_the_decode_allowance() {
+        let width = u32::try_from(crate::MAX_RASTER_ALLOC / 12 + 1).unwrap();
+        let bytes = cmyk_header(width, 7, 8, &[0, 2, 0]);
+        let decoder = || tiff::decoder::Decoder::new(as_black_is_zero(&bytes).unwrap()).unwrap();
+        let n = width as usize;
+        assert!(with_output_room(decoder(), bytes.len(), n, 7, 8, 4).is_some(), "samples and four output channels fit");
+        assert!(with_output_room(decoder(), bytes.len(), n, 7, 8, 5).is_none(), "the additional alpha plane crosses the allowance");
+        assert!(extra_samples_tiff_inks(&bytes).is_err(), "refused from the header without allocating the declared samples");
     }
 
     /// Patched bytes read the same whole, a byte at a time and after a seek into a patch.
@@ -1650,6 +1993,12 @@ mod tests {
         let mut b = [9; 3];
         from.read_exact(&mut b).unwrap();
         assert_eq!(b, [0, 16, 17], "the second byte of the first patch, then the file");
+    }
+
+    #[test]
+    fn cmyk_alpha_must_name_a_sample_the_pixel_has() {
+        let bytes = extras_tiff::<Cmyk6x8>(&[0, 0, 2], &[0, 0, 0, 255, 9, 255]);
+        assert!(extra_samples_tiff_inks(&bytes).is_err(), "a named alpha beyond the pixel cannot become opaque");
     }
 
     /// A grayscale TIFF whose alpha follows another extra sample reads that alpha.
@@ -1769,6 +2118,54 @@ mod tests {
         put(&mut f, 0, word);
         f.extend(tail);
         f
+    }
+
+    #[test]
+    fn tiff_profile_lengths_reject_unsupported_tags_without_reading_payloads() {
+        let big = false;
+        let base = vec![
+            (256, 4, vec![1]),
+            (257, 4, vec![1]),
+            (258, 3, vec![8]),
+            (262, 3, vec![1]),
+            (273, 4, vec![if big { 16 } else { 8 }]),
+            (277, 3, vec![1]),
+            (278, 4, vec![1]),
+            (279, 4, vec![1]),
+        ];
+        assert!(tiff_icc_profile_len(&tiff_file(big, &base, &[90])).is_none());
+        for (ty, payload) in [(1, vec![10, 20, 30]), (7, vec![10, 20, 30]), (3, vec![10, 20, 30]), (7, vec![])] {
+            let mut entries = base.clone();
+            entries.push((34675, ty, payload.clone()));
+            let bytes = tiff_file(big, &entries, &[90]);
+            let supported = matches!(ty, 1 | 7) && !payload.is_empty();
+            let len = tiff_icc_profile_len(&bytes);
+            assert_eq!(len.is_some(), supported);
+            if supported {
+                assert_eq!(len, Some(payload.len() as u64));
+                // A profile of four bytes or fewer is held in the entry itself.
+                assert_eq!(tiff_icc_profile_stored_len(&bytes), len);
+                assert_eq!(tiff_icc_profile(&bytes), Some(payload.iter().map(|&v| v as u8).collect()));
+            } else {
+                assert!(tiff_icc_profile_stored_len(&bytes).is_none());
+            }
+        }
+        // Point a supported out-of-line tag beyond EOF: its size can still be read safely.
+        let mut entries = base;
+        entries.push((34675, 7, vec![10; 16]));
+        let mut bytes = tiff_file(big, &entries, &[90]);
+        assert_eq!(tiff_icc_profile_stored_len(&bytes), Some(16));
+        bytes.truncate(bytes.len() - 16);
+        assert_eq!(tiff_icc_profile_len(&bytes), Some(16));
+        assert!(tiff_icc_profile_stored_len(&bytes).is_none());
+        assert!(tiff_icc_profile(&bytes).is_none());
+        // One byte short of the declared length is outside the file too.
+        let mut short = tiff_file(big, &entries, &[90]);
+        short.truncate(short.len() - 1);
+        assert!(tiff_icc_profile_stored_len(&short).is_none());
+        // The profile reader continues to reject BigTIFF headers.
+        assert!(tiff_icc_profile_len(&tiff_file(true, &entries, &[90])).is_none());
+        assert!(tiff_icc_profile_len(b"not an image").is_none());
     }
 
     /// A JPEG of four components whose progressive frame header declares `w` × `h` pixels, with a
@@ -1953,8 +2350,124 @@ mod tests {
         assert_eq!(oversized_tiff(&file(17)), Some((1, 17)), "about 17 million steps");
     }
 
+    /// A tiny CMYK raster with an oversized metadata payload (ICC, XMP, Photoshop resources or
+    /// layers) is rejected before `craft_image_codecs` opens it and allocates the metadata.
+    #[test]
+    fn a_small_cmyk_tiff_with_oversized_metadata_is_refused_before_decoding() {
+        let base_entries = [
+            (256u16, 4u16, vec![1u64]),
+            (257, 4, vec![1]),
+            (258, 3, vec![8, 8, 8, 8]),
+            (259, 3, vec![1]),
+            (262, 3, vec![5]),
+            (273, 4, vec![8]),
+            (277, 3, vec![4]),
+            (278, 4, vec![1]),
+            (279, 4, vec![4]),
+        ];
+        let baseline = tiff_file(false, &base_entries, &[10, 20, 30, 40]);
+        assert!(!oversized_tiff_metadata(&baseline));
+        assert!(stored_cmyk_tiff(&baseline, None).is_some());
+
+        let over = usize::try_from(MAX_TIFF_ICC + 1).unwrap();
+        let mut data = vec![0u8; 4 + over];
+        data[..4].copy_from_slice(&[10, 20, 30, 40]);
+
+        for tag in [34675u16, 700, 34377, 37724] {
+            let mut entries = base_entries.to_vec();
+            entries.push((tag, 7, vec![0, 0, 0, 0, 0]));
+            entries.sort_by_key(|e| e.0);
+            let mut file = tiff_file(false, &entries, &data);
+            // Patch the metadata entry's count to `over` and its value offset to byte 12 (right
+            // after the 4 pixel bytes in `data`).
+            let ifd = 8 + data.len();
+            let idx = entries.iter().position(|e| e.0 == tag).unwrap();
+            let entry_at = ifd + 2 + idx * 12;
+            file[entry_at + 4..entry_at + 8].copy_from_slice(&u32::try_from(over).unwrap().to_le_bytes());
+            file[entry_at + 8..entry_at + 12].copy_from_slice(&12u32.to_le_bytes());
+
+            assert!(oversized_tiff_metadata(&file), "tag {tag}");
+            assert!(tiff_source(&file).is_none(), "tag {tag}");
+            assert!(stored_cmyk_tiff(&file, None).is_none(), "tag {tag}");
+        }
+
+        // A directory declaring more entries than the scan bound (e.g. an oversized ICC tag past
+        // index 4095) must also be rejected rather than returning `false` after a partial scan.
+        let mut many_entries = base_entries.to_vec();
+        let mut next_tag = 40000u16;
+        while many_entries.len() < 4097 {
+            if !many_entries.iter().any(|e| e.0 == next_tag) {
+                many_entries.push((next_tag, 4, vec![0]));
+            }
+            next_tag += 1;
+        }
+        many_entries.push((34675, 7, vec![0, 0, 0, 0, 0]));
+        many_entries.sort_by_key(|e| e.0);
+        let mut many_file = tiff_file(false, &many_entries, &data);
+        let many_ifd = 8 + data.len();
+        let icc_idx = many_entries.iter().position(|e| e.0 == 34675).unwrap();
+        let icc_entry = many_ifd + 2 + icc_idx * 12;
+        many_file[icc_entry + 4..icc_entry + 8].copy_from_slice(&u32::try_from(over).unwrap().to_le_bytes());
+        many_file[icc_entry + 8..icc_entry + 12].copy_from_slice(&12u32.to_le_bytes());
+        assert!(oversized_tiff_metadata(&many_file));
+        assert!(tiff_source(&many_file).is_none());
+        assert!(stored_cmyk_tiff(&many_file, None).is_none());
+    }
+
     fn inks() -> Inks {
         Inks::new(3, 2, vec![0, 40, 100, 0, 255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 12, 34, 56, 78]).unwrap()
+    }
+
+    #[test]
+    fn cmyk_samples_stay_with_the_first_tiff_directory() {
+        use tiff::encoder::{TiffEncoder, colortype::CMYK8};
+        use tiff::tags::Tag;
+        let mut bytes = Cursor::new(Vec::new());
+        {
+            let mut encoder = TiffEncoder::new(&mut bytes).unwrap();
+            let mut preview = encoder.new_image::<CMYK8>(1, 1).unwrap();
+            preview.encoder().write_tag(Tag::NewSubfileType, 1u32).unwrap();
+            preview.write_data(&[12, 34, 56, 78]).unwrap();
+            encoder.new_image::<CMYK8>(2, 1).unwrap().write_data(&[0, 255, 0, 0, 0, 0, 255, 0]).unwrap();
+        }
+        let source = tiff_source(bytes.get_ref()).unwrap();
+        assert_eq!((source.width, source.height), (1, 1));
+        let Samples::Eight(samples) = source.samples else { panic!("expected stored eight-bit samples") };
+        assert_eq!(samples, [12, 34, 56, 78]);
+    }
+
+    /// Distinguishes the shared `craft-image-codecs` CMYK TIFF read/write path from the old
+    /// `tiff`-crate implementation: `write_cmyk_tiff` writes Deflate with horizontal differencing
+    /// (`Predictor = 2`), and `tiff_source` keeps the four CMYK inks of a multiband CMYK TIFF with
+    /// four non-alpha extra samples (`ExtraSamples = [0, 0, 0, 0]`).
+    #[test]
+    fn cmyk_tiff_read_and_write_use_shared_codec_behavior() {
+        let written = ImageBlob::cmyk_tiff(&inks()).unwrap();
+        let mut decoder = tiff::decoder::Decoder::new(Cursor::new(written.bytes.as_slice())).unwrap();
+        assert_eq!(decoder.find_tag_unsigned::<u16>(tiff::tags::Tag::Predictor).ok().flatten(), Some(2));
+
+        let multiband = extras_tiff::<Cmyk8x8>(&[0, 0, 0, 0], &[255, 0, 0, 0, 9, 10, 11, 12]);
+        let source = tiff_source(&multiband).expect("shared decoder keeps CMYK inks with four non-alpha extra samples");
+        assert_eq!((source.width, source.height), (1, 1));
+        let Samples::Eight(samples) = source.samples else { panic!("expected stored eight-bit samples") };
+        assert_eq!(samples, [255, 0, 0, 0]);
+    }
+
+    /// An opaque 8-bit CMYK TIFF of more than 2²⁶ pixels (8,193 × 8,192) is stored as it is and
+    /// read back with its inks.
+    #[test]
+    fn a_cmyk_tiff_of_more_than_64_megapixels_keeps_its_inks() {
+        let (width, rows) = (8193u32, 8192u32);
+        assert!(u64::from(width) * u64::from(rows) > 1 << 26);
+        let mut data = vec![0u8; usize::try_from(u64::from(width) * u64::from(rows) * 4).unwrap()];
+        data[..4].copy_from_slice(&[10, 20, 30, 40]);
+        let last = data.len() - 4;
+        data[last..].copy_from_slice(&[50, 60, 70, 80]);
+        let inks = Inks::new(width, rows, data).expect("within the limit");
+        let blob = ImageBlob::cmyk_tiff(&inks).unwrap();
+        assert!(blob.is_cmyk());
+        assert_eq!(stored_cmyk_tiff(&blob.bytes, None).as_deref(), Some(blob.bytes.as_slice()), "stored as it is");
+        assert!(blob.cmyk() == Some(inks), "read with its inks");
     }
 
     #[test]
@@ -1966,6 +2479,35 @@ mod tests {
         // Every image reader sees an RGB image: cyan is (0, 255, 255).
         let rgb = image::load_from_memory(&b.bytes).unwrap().to_rgb8();
         assert_eq!(rgb.get_pixel(1, 0).0, [0, 255, 255]);
+    }
+
+    /// A CMYK TIFF written with a CMYK profile carries it byte for byte as tag 34675; a profile of
+    /// other colors, and none, leave the TIFF untagged. The inks are the same either way.
+    #[test]
+    fn a_cmyk_tiff_carries_the_cmyk_profile_it_is_given() {
+        let profile = |space: &[u8; 4]| {
+            let mut icc = vec![0u8; 128];
+            icc[0..4].copy_from_slice(&128u32.to_be_bytes());
+            icc[16..20].copy_from_slice(space);
+            icc[36..40].copy_from_slice(b"acsp");
+            icc
+        };
+        let cmyk = profile(b"CMYK");
+        let b = ImageBlob::cmyk_tiff_with_icc(&inks(), Some(&cmyk)).unwrap();
+        assert_eq!(b.cmyk_icc_profile(), Some(cmyk), "the profile, byte for byte");
+        assert_eq!(b.cmyk(), Some(inks()));
+        // Read back up to 16 MiB; a longer one isn't read.
+        for (len, read) in [(16 << 20, true), ((16 << 20) + 1, false)] {
+            let mut big = profile(b"CMYK");
+            big.resize(len, 0);
+            let b = ImageBlob::cmyk_tiff_with_icc(&inks(), Some(&big)).unwrap();
+            assert_eq!(b.cmyk_icc_profile().is_some_and(|p| p == big), read, "{len} bytes");
+        }
+        for icc in [Some(profile(b"RGB ")), None] {
+            let b = ImageBlob::cmyk_tiff_with_icc(&inks(), icc.as_deref()).unwrap();
+            assert_eq!(tiff_icc_profile(&b.bytes), None, "{icc:?}");
+            assert_eq!(b.cmyk(), Some(inks()));
+        }
     }
 
     #[test]
@@ -2001,6 +2543,52 @@ mod tests {
     }
 
     #[test]
+    fn opaque_samplers_share_inks_without_reusing_other_images_or_failed_decodes() {
+        let opaque = ImageBlob::cmyk_tiff(&inks()).unwrap();
+        for straight_first in [false, true] {
+            let mut cache = InkSampleCache([None, None]);
+            let first = cache.get(&opaque, straight_first).unwrap();
+            let second = cache.get(&opaque, !straight_first).unwrap();
+            assert!(Arc::ptr_eq(&first, &second), "opaque samplers retain one allocation in either order");
+            let alpha = ImageBlob::new("image/tiff", extras_tiff::<Cmyk6x8>(&[0, 1], &[0, 0, 0, 128, 9, 128]));
+            let stored = cache.get(&alpha, false).unwrap();
+            let straight = cache.get(&alpha, true).unwrap();
+            assert!(!Arc::ptr_eq(&stored, &straight));
+            assert_eq!(stored.data, [0, 0, 0, 128]);
+            assert_eq!(straight.data, [0, 0, 0, 255]);
+            let broken = ImageBlob::new("image/tiff", extras_tiff::<Cmyk6x8>(&[0, 0, 2], &[0, 0, 0, 128, 9, 128]));
+            assert!(cache.get(&broken, true).is_none(), "failed alpha cannot reuse another image's inks");
+            assert!(Arc::ptr_eq(&straight, &cache.get(&alpha, true).unwrap()), "failure preserves the valid cache");
+            let replaced = cache.get(&opaque, true).unwrap();
+            assert_eq!(replaced.data, first.data);
+            assert!(Arc::ptr_eq(&replaced, &cache.get(&opaque, false).unwrap()));
+        }
+    }
+
+    #[test]
+    fn stored_and_straight_cmyk_samples_keep_separate_caches() {
+        for extra in [1, 2] {
+            let bytes = extras_tiff::<Cmyk6x8>(&[0, extra], &[0, 0, 0, 128, 9, 128]);
+            let blob = ImageBlob::new("image/tiff", bytes);
+            for _ in 0..2 {
+                assert_eq!(blob.sample_cmyk_object(0.0, 0.0, (1, 1), 1), Some([0, 0, 0, 128]));
+                assert_eq!(blob.sample_straight_cmyk_object(0.0, 0.0, (1, 1), 1), Some([0, 0, 0, if extra == 1 { 255 } else { 128 }]));
+                assert_eq!(blob.sample_cmyk_object(1.0, 0.0, (1, 1), 1), None);
+                assert_eq!(blob.sample_straight_cmyk_object(f64::NAN, 0.0, (1, 1), 1), None);
+            }
+        }
+        let opaque = ImageBlob::cmyk_tiff(&inks()).unwrap();
+        assert_eq!(opaque.sample_straight_cmyk_object(0.0, 0.0, (3, 2), 1), opaque.sample_cmyk_object(0.0, 0.0, (3, 2), 1));
+        let bytes = extras_tiff::<Cmyk6x8>(&[0, 0, 2], &[0, 0, 0, 128, 9, 128]);
+        let missing_alpha = ImageBlob::new("image/tiff", bytes);
+        assert!(extra_samples_tiff_inks(&missing_alpha.bytes).is_err());
+        assert_eq!(missing_alpha.sample_straight_cmyk_object(0.0, 0.0, (1, 1), 1), None);
+        let broken = ImageBlob::new("image/tiff", b"broken".to_vec());
+        assert_eq!(broken.sample_straight_cmyk_object(0.0, 0.0, (1, 1), 1), None);
+        assert_eq!(broken.sample_cmyk_object(0.0, 0.0, (1, 1), 1), None);
+    }
+
+    #[test]
     fn a_cmyk_image_samples_its_ink_amounts() {
         let b = ImageBlob::cmyk_tiff(&inks()).unwrap();
         assert_eq!(b.sample_cmyk_object(0.5, 0.5, (3, 2), 1), Some([0, 40, 100, 0]));
@@ -2031,6 +2619,53 @@ mod tests {
         }
     }
 
+    /// A CMYK JPEG given a profile carries it in place of its own, its samples as they were; a
+    /// profile longer than 255 segments hold, an empty one and bytes that aren't a JPEG give none.
+    #[test]
+    fn a_cmyk_jpeg_carries_the_profile_it_is_given() {
+        let profile = |len: usize, mark: u8| {
+            let mut icc = vec![mark; len];
+            icc[16..20].copy_from_slice(b"CMYK");
+            icc
+        };
+        let px: Vec<u8> = (0..16 * 16).flat_map(|_| [10u8, 40, 100, 20]).collect();
+        let mut jpg = Vec::new();
+        let mut e = jpeg_encoder::Encoder::new(&mut jpg, 100);
+        e.add_icc_profile(&profile(300_000, 1)).unwrap();
+        e.encode(&px, 16, 16, jpeg_encoder::ColorType::Cmyk).unwrap();
+        let inks = ImageBlob::new("image/jpeg", jpg.clone()).cmyk().unwrap();
+        // One segment holds 65,519 bytes of a profile.
+        for len in [128, 65_519, 65_520, 300_000, 1 << 20] {
+            let icc = profile(len, 2);
+            let b = ImageBlob::new("image/jpeg", jpeg_with_icc(&jpg, &icc).unwrap());
+            assert!(b.cmyk_icc_profile() == Some(icc), "{len} bytes");
+            assert!(b.cmyk() == Some(inks.clone()), "{len} bytes: the samples as they were");
+        }
+        // A profile segment after the quantization table is taken out too.
+        let dqt = jpg.windows(2).position(|w| w == [0xFF, 0xDB]).unwrap();
+        let after = dqt + 2 + usize::from(u16::from_be_bytes([jpg[dqt + 2], jpg[dqt + 3]]));
+        let mut late = jpg.clone();
+        let stale = profile(128, 3);
+        let segment = [&[0xFF, 0xE2, 0, 144][..], ICC_SEGMENT, &[1, 1], &stale].concat();
+        late.splice(after..after, segment);
+        let icc = profile(128, 2);
+        let b = jpeg_with_icc(&late, &icc).unwrap();
+        assert_eq!(b.windows(ICC_SEGMENT.len()).filter(|w| *w == ICC_SEGMENT).count(), 1, "one profile segment");
+        assert!(ImageBlob::new("image/jpeg", b).cmyk_icc_profile() == Some(icc));
+        // Fill bytes before the quantization table's marker are passed over.
+        let mut filled = jpg.clone();
+        filled.splice(dqt..dqt, [0xFF; 3]);
+        assert!(ImageBlob::new("image/jpeg", filled.clone()).cmyk() == Some(inks.clone()), "the decoder reads it");
+        let icc = profile(128, 2);
+        let b = ImageBlob::new("image/jpeg", jpeg_with_icc(&filled, &icc).unwrap());
+        assert!(b.cmyk_icc_profile() == Some(icc), "fill bytes");
+        assert!(b.cmyk() == Some(inks.clone()), "fill bytes: the samples as they were");
+        assert!(jpeg_with_icc(&jpg, &profile(255 * 65_519, 2)).is_some(), "255 segments");
+        assert!(jpeg_with_icc(&jpg, &profile(255 * 65_519 + 1, 2)).is_none(), "256 segments");
+        assert!(jpeg_with_icc(&jpg, &[]).is_none(), "empty");
+        assert!(jpeg_with_icc(&ImageBlob::cmyk_tiff(&inks).unwrap().bytes, &profile(128, 2)).is_none(), "a TIFF");
+    }
+
     #[test]
     fn other_images_are_not_cmyk() {
         let mut png = Vec::new();
@@ -2042,6 +2677,97 @@ mod tests {
         }
         assert_eq!(Inks::new(2, 2, vec![0; 15]), None, "too few samples");
         assert_eq!(Inks::new(0, 2, vec![]), None, "empty");
-        assert_eq!(Inks::new(1 << 14, 1 << 13, vec![]), None, "too large");
+        let wide = u32::try_from(MAX_CMYK_PIXELS >> 13).unwrap();
+        assert_eq!(pixels(wide, 1 << 13), Some(MAX_CMYK_PIXELS), "at the limit");
+        assert_eq!(pixels(wide + 1, 1 << 13), None, "too large");
+    }
+
+    /// The CMYK JPEG reader before craft-image-codecs read the inks (zune-jpeg, every sample
+    /// inverted, libjpeg's truncating YCCK conversion), the reference [`jpeg_inks`] matches.
+    fn zune_inks(bytes: &[u8]) -> Option<Inks> {
+        use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+        let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), DecoderOptions::default());
+        d.decode_headers().ok()?;
+        let space = d.input_colorspace()?;
+        if d.info()?.components != 4 || !matches!(space, ColorSpace::CMYK | ColorSpace::YCCK) {
+            return None;
+        }
+        let (w, h) = d.dimensions()?;
+        let (w, h) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+        pixels(w, h)?;
+        d.set_options(DecoderOptions::default().jpeg_set_out_colorspace(space));
+        let mut data = d.decode().ok()?;
+        for p in data.as_chunks_mut::<4>().0 {
+            if space == ColorSpace::YCCK {
+                let [y, cb, cr] = [p[0], p[1], p[2]].map(f32::from);
+                p[0] = (434.456 - y - 1.402 * cr).clamp(0.0, 255.0) as u8;
+                p[1] = (119.541 - y + 0.344 * cb + 0.714 * cr).clamp(0.0, 255.0) as u8;
+                p[2] = (481.816 - y - 1.772 * cb).clamp(0.0, 255.0) as u8;
+            }
+            for v in p.iter_mut() {
+                *v = 255 - *v;
+            }
+        }
+        Inks::new(w, h, data)
+    }
+
+    /// CMYK and YCCK JPEGs of many sizes, samplings and qualities, baseline and progressive, with
+    /// and without Adobe's marker and an ICC profile, read the inks, size, component count and
+    /// profile the zune-jpeg reader read; so do gray and RGB JPEGs (no inks) and cut-off files.
+    /// The frames it panicked on (progressive 4:2:0 CMYK, whose C, M and Y `jpeg-encoder` writes at
+    /// 1×1 and K at 2×2) read as no inks.
+    #[test]
+    fn cmyk_jpegs_read_as_the_zune_reader_read_them() {
+        use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+        let reference_size = |bytes: &[u8]| {
+            use zune_jpeg::zune_core::{bytestream::ZCursor, options::DecoderOptions};
+            let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), DecoderOptions::default());
+            d.decode_headers().ok()?;
+            let (w, h) = d.dimensions()?;
+            Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?, usize::from(d.info()?.components), d.icc_profile().filter(|i| !i.is_empty())))
+        };
+        let (mut files, mut read, mut panicked) = (0, 0, 0);
+        for (i, (w, h)) in [(1u16, 1u16), (7, 3), (16, 16), (33, 31), (100, 77)].into_iter().enumerate() {
+            let n = usize::from(w) * usize::from(h);
+            let px: Vec<u8> = (0..n * 4).map(|k| ((k * 2_654_435_761 + i * 97) >> 7) as u8).collect();
+            for ty in [ColorType::Cmyk, ColorType::CmykAsYcck, ColorType::Rgba, ColorType::Luma] {
+                for (q, sampling, progressive, icc) in [
+                    (100, SamplingFactor::R_4_4_4, false, false),
+                    (70, SamplingFactor::R_4_2_0, true, true),
+                    (40, SamplingFactor::R_4_2_2, false, false),
+                ] {
+                    let mut out = Vec::new();
+                    let mut e = Encoder::new(&mut out, q);
+                    e.set_sampling_factor(sampling);
+                    e.set_progressive(progressive);
+                    if icc {
+                        let mut icc = vec![4; 70_000];
+                        icc[16..20].copy_from_slice(b"CMYK");
+                        e.add_icc_profile(&icc).unwrap();
+                    }
+                    let samples = if ty == ColorType::Luma { &px[..n] } else { &px[..] };
+                    e.encode(samples, w, h, ty).unwrap();
+                    let cut = out[..out.len() * 2 / 3].to_vec();
+                    for file in [out, cut] {
+                        let b = ImageBlob::new("image/jpeg", file.clone());
+                        // The zune-jpeg reader panicked on some subsampled CMYK frames; those
+                        // read as no inks now.
+                        let inks = std::panic::catch_unwind(|| zune_inks(&file)).unwrap_or_else(|_| {
+                            panicked += 1;
+                            None
+                        });
+                        read += usize::from(inks.is_some());
+                        assert_eq!(b.cmyk(), inks, "{w}x{h} {ty:?} q{q}");
+                        let r = reference_size(&file);
+                        assert_eq!(b.header_size(), r.as_ref().map(|r| (r.0, r.1)));
+                        assert_eq!(jpeg_components(&file), r.as_ref().map(|r| r.2));
+                        assert_eq!(jpeg_icc(&file), r.and_then(|r| r.3));
+                        files += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(files, 5 * 4 * 3 * 2);
+        assert!(read > 20 && panicked > 0, "{read} read as inks, {panicked} panicked");
     }
 }

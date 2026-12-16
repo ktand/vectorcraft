@@ -4,7 +4,7 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use vectorcraft_geom::{PathData, SubPath};
+use craft_geom::{PathData, SubPath};
 
 use super::{Edge, Kind, Net, P, Param, Unit, Values, polygon};
 
@@ -359,7 +359,7 @@ mod tests {
     /// A round hole is round: its points lie at the radius.
     #[test]
     fn circles_are_round() {
-        use vectorcraft_geom::ParamCurve;
+        use craft_geom::ParamCurve;
         let c = circle((10.0, 20.0), 3.0);
         assert!(c.closed);
         for i in 0..c.segment_count() {

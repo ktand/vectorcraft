@@ -40,9 +40,9 @@ pub fn for_print(d: &Document) -> Option<Document> {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{PathData, Point, SubPath};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_geom::{PathData, Point, SubPath};
 
     use super::*;
 

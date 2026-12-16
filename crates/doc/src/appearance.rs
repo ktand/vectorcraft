@@ -12,8 +12,11 @@ pub use layers::{Effect, FillLayer, StrokeGradientMode, StrokeLayer, stroke_pain
 pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, WidthProfile};
 pub use stroke_style::{ArrowAlign, Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign};
 
+/// Source inks of a transient generated paint, retained only for export diagnostics.
+pub type PaintSources = Option<std::sync::Arc<Vec<(Color, Option<String>)>>>;
+
 /// One entry of the appearance stack.
-// A stroke takes 328 bytes and a fill 104; an appearance holds a few of each.
+// Stroke layers are larger than fills; an appearance holds a few of each.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -127,8 +130,8 @@ impl Appearance {
     pub fn stroke_mut(&mut self) -> Option<&mut StrokeLayer> {
         self.items.iter_mut().rev().find_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None })
     }
-    /// This appearance for other art: the pen pressure, tilt, bearing and rotation its strokes
-    /// were drawn with stay with them.
+    /// This appearance for other art: the pen pressure, tilt, bearing, rotation and wheel its
+    /// strokes were drawn with stay with them.
     pub fn without_pressure(mut self) -> Self {
         for it in &mut self.items {
             if let AppearanceItem::Stroke(s) = it {
@@ -136,12 +139,18 @@ impl Appearance {
                 s.tilt = None;
                 s.bearing = None;
                 s.rotation = None;
+                s.wheel = None;
             }
         }
         self
     }
     pub fn fill_paint(&self) -> Paint {
         self.fill().map(|f| f.paint.clone()).unwrap_or(Paint::None)
+    }
+    /// Whether any visible fill has non-None paint. Unlike [`Self::fill`], this
+    /// includes lower fills in the stack; zero opacity still counts for selecting its geometry.
+    pub fn has_visible_fill(&self) -> bool {
+        self.items.iter().any(|item| matches!(item, AppearanceItem::Fill(fill) if fill.visible && !fill.paint.is_none()))
     }
     pub fn stroke_paint(&self) -> Paint {
         self.stroke().map(|s| s.paint.clone()).unwrap_or(Paint::None)
@@ -335,6 +344,22 @@ impl Appearance {
             _ => None,
         })
     }
+
+    // Include the original gradient a print plate will use to color brush pieces.
+    fn drawing_gradients_mut(&mut self) -> impl Iterator<Item = &mut vectorcraft_color::GradientPaint> {
+        self.items.iter_mut().flat_map(|item| {
+            match item {
+                AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => [Some(&mut **g), None],
+                AppearanceItem::Stroke(stroke) => {
+                    let mut gradients = stroke.drawing_gradients_mut();
+                    [gradients.next(), gradients.next()]
+                }
+                _ => [None, None],
+            }
+            .into_iter()
+            .flatten()
+        })
+    }
     /// Gradient paints of the fills and strokes.
     pub(crate) fn gradients(&self) -> impl Iterator<Item = &vectorcraft_color::GradientPaint> {
         self.items.iter().filter_map(|i| match i {
@@ -392,13 +417,13 @@ impl Appearance {
     }
     /// Fix unplaced gradients to their fit on `bounds` (the object's geometric bounds; strokes fit
     /// the stroke-inflated box), so they can follow transforms that refitting wouldn't reproduce.
-    pub fn pin_gradients(&mut self, bounds: vectorcraft_geom::Rect) {
+    pub fn pin_gradients(&mut self, bounds: craft_geom::Rect) {
         for i in &mut self.items {
             match i {
                 AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => g.pin(bounds),
                 AppearanceItem::Stroke(s) => {
                     let b = s.paint_bounds(bounds);
-                    if let Paint::Gradient(g) = &mut s.paint {
+                    for g in s.drawing_gradients_mut() {
                         g.pin(b);
                     }
                 }
@@ -409,13 +434,13 @@ impl Appearance {
     /// Move placed gradients from an object whose geometric bounds are `from` to one whose bounds
     /// are `to`, keeping them at the same place relative to the box (strokes: relative to their
     /// stroke-inflated boxes, as they fit).
-    pub fn rebase_gradients(&mut self, from: vectorcraft_geom::Rect, to: vectorcraft_geom::Rect) {
+    pub fn rebase_gradients(&mut self, from: craft_geom::Rect, to: craft_geom::Rect) {
         for i in &mut self.items {
             match i {
                 AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => g.rebase(from, to),
                 AppearanceItem::Stroke(s) => {
                     let (f, t) = (s.paint_bounds(from), s.paint_bounds(to));
-                    if let Paint::Gradient(g) = &mut s.paint {
+                    for g in s.drawing_gradients_mut() {
                         g.rebase(f, t);
                     }
                 }
@@ -424,8 +449,8 @@ impl Appearance {
         }
     }
     /// Map placed gradients through `a`.
-    pub fn transform_gradients(&mut self, a: vectorcraft_geom::Affine) {
-        for g in self.gradients_mut() {
+    pub fn transform_gradients(&mut self, a: craft_geom::Affine) {
+        for g in self.drawing_gradients_mut() {
             g.transform(a);
         }
     }
@@ -433,23 +458,25 @@ impl Appearance {
     /// geometric bounds are `bounds` with a warp, given its local affine approximation at a point
     /// (taken at the middle of each gradient's vector). Unplaced ones are fixed to their fit first;
     /// other gradients stay as they are.
-    pub fn warp_linear_gradients(&mut self, bounds: vectorcraft_geom::Rect, near: &dyn Fn(vectorcraft_geom::Point) -> vectorcraft_geom::Affine) {
+    pub fn warp_linear_gradients(&mut self, bounds: craft_geom::Rect, near: &dyn Fn(craft_geom::Point) -> craft_geom::Affine) {
+        let warp = |g: &mut vectorcraft_color::GradientPaint, bounds| {
+            if g.gradient.kind == vectorcraft_color::GradientKind::Linear {
+                g.pin(bounds);
+                if let Some(geom) = g.geom {
+                    g.transform(near(geom.start.midpoint(geom.end)));
+                }
+            }
+        };
         for i in &mut self.items {
-            let (g, b) = match i {
-                AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => (g, bounds),
+            match i {
+                AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => warp(g, bounds),
                 AppearanceItem::Stroke(s) => {
                     let b = s.paint_bounds(bounds);
-                    let Paint::Gradient(g) = &mut s.paint else { continue };
-                    (g, b)
+                    for g in s.drawing_gradients_mut() {
+                        warp(g, b);
+                    }
                 }
-                _ => continue,
-            };
-            if g.gradient.kind != vectorcraft_color::GradientKind::Linear {
-                continue;
-            }
-            g.pin(b);
-            if let Some(geom) = g.geom {
-                g.transform(near(geom.start.midpoint(geom.end)));
+                _ => {}
             }
         }
     }
@@ -457,8 +484,8 @@ impl Appearance {
     /// at each gradient's center: the start of a radial, conic or diamond, the middle of a linear
     /// vector).
     /// Freeform points each follow the warp at their own position.
-    pub fn warp_gradients(&mut self, near: &dyn Fn(vectorcraft_geom::Point) -> vectorcraft_geom::Affine) {
-        for g in self.gradients_mut() {
+    pub fn warp_gradients(&mut self, near: &dyn Fn(craft_geom::Point) -> craft_geom::Affine) {
+        for g in self.drawing_gradients_mut() {
             let freeform = g.freeform.take();
             if let Some(geom) = g.geom {
                 let c = if g.gradient.kind.is_centered() { geom.start } else { geom.start.midpoint(geom.end) };

@@ -12,9 +12,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use craft_geom::{FillRule, PathData, Point, Rect, SubPath};
+use craft_pathops::{BoolOp, DEFAULT_PRECISION, Join, offset_path, try_area, try_boolean};
 use vectorcraft_cutjob::{JobWarning, OpKind, SourceRef};
-use vectorcraft_geom::{FillRule, PathData, Point, Rect, SubPath};
-use vectorcraft_pathops::{BoolOp, DEFAULT_PRECISION, Join, offset_path, try_area, try_boolean};
 
 use crate::prepare::Polyline;
 

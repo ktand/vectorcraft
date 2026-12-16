@@ -6,13 +6,13 @@
 
 use std::sync::Arc;
 
+use craft_geom::PathData;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_cutjob::Op;
 use vectorcraft_cutting::ops::{NS, PREFIX, set_own_op};
 use vectorcraft_cutting::popup::{BASE_PCT, DASH_MM, MARGIN_MM, Options, STRUT_MM, popup};
 use vectorcraft_doc::{Appearance, ForeignAttribute, Node, NodeId, NodeKind};
-use vectorcraft_geom::PathData;
 
 use super::{CommandSpec, Result, Session, bad, check_numbers, cmd, has_doc};
 
@@ -129,7 +129,7 @@ pub(super) fn off_the_mat(d: &vectorcraft_doc::Document, card: &PathData, what: 
     let s = vectorcraft_cutting::settings(d);
     let (Some(p), Some(b)) = (vectorcraft_cutting::placement::place(&s, d), card.bounds()) else { return vec![] };
     let c = p.mat.cut_area_mm;
-    let corners = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(|(x, y)| p.doc_to_mat * vectorcraft_geom::Point::new(x, y));
+    let corners = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(|(x, y)| p.doc_to_mat * craft_geom::Point::new(x, y));
     let on = corners.iter().all(|q| q.x >= c.x0 - 1e-6 && q.y >= c.y0 - 1e-6 && q.x <= c.x1 + 1e-6 && q.y <= c.y1 + 1e-6);
     if on {
         return vec![];

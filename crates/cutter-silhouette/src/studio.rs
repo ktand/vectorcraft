@@ -465,7 +465,16 @@ mod tests {
             ",,,\n\n\"\"\"",
             "full_name,cutter_class_id,(force.pressure),(speed),(tool.type),category,uuid,parent_uuid,action\n,,,,,group,,,\n,,x,y,,leaf,,,cut",
         ] {
-            let _ = import(text, "", Depth::File);
+            // An answer within the limits or an error that says why, never a panic.
+            match import(text, "", Depth::File) {
+                Ok(got) => {
+                    assert!(got.materials.len() <= MAX_MATERIALS, "{text:?}");
+                    for m in &got.materials {
+                        assert!(!m.name.is_empty() && m.name.chars().count() <= MAX_NAME, "{text:?}: {:?}", m.name);
+                    }
+                }
+                Err(why) => assert!(!why.is_empty(), "{text:?}"),
+            }
         }
     }
 

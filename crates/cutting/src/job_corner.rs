@@ -8,8 +8,8 @@
 //! each layer in the corner by its own size. With weeding on, the weed box round it is a margin
 //! larger, so the box is measured. The alignment cross is placed after, wherever there is room.
 
+use craft_geom::{Affine, Shape};
 use vectorcraft_cutjob::{CuttingSettings, JobCorner, JobWarning, RectMm};
-use vectorcraft_geom::{Affine, Shape};
 
 use crate::geometry::Outline;
 use crate::placement::Placement;

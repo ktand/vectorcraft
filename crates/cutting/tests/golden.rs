@@ -1,6 +1,7 @@
 //! Golden jobs: hand-written SVGs (`tests/golden/*.svg`) made into cut jobs, compared with the
 //! jobs kept next to them (`*.job.json`). The same file always makes the same job. To accept a
-//! change in the jobs, run with `UPDATE_GOLDEN=1` and review the diff.
+//! change in the jobs, run `cargo test -p vectorcraft-cutting --test golden -- --ignored update_golden`
+//! and review the diff.
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -43,24 +44,43 @@ fn round(v: &mut Value) {
     }
 }
 
-#[test]
-fn golden_jobs() {
-    let update = std::env::var_os("UPDATE_GOLDEN").is_some();
+/// The hand-written SVGs, in name order, each with the job it makes now (the same each time).
+fn jobs_now() -> Vec<(PathBuf, Value)> {
     let mut inputs: Vec<PathBuf> =
         std::fs::read_dir(dir()).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "svg")).collect();
     inputs.sort();
     assert!(!inputs.is_empty());
-    for svg in inputs {
-        let text = std::fs::read_to_string(&svg).unwrap();
-        let got = job_of(&text);
-        assert_eq!(got, job_of(&text), "{}: the same file makes the same job", svg.display());
+    inputs
+        .into_iter()
+        .map(|svg| {
+            let text = std::fs::read_to_string(&svg).unwrap();
+            let got = job_of(&text);
+            assert_eq!(got, job_of(&text), "{}: the same file makes the same job", svg.display());
+            (svg, got)
+        })
+        .collect()
+}
+
+/// How a changed job is accepted.
+const UPDATE: &str = "`cargo test -p vectorcraft-cutting --test golden -- --ignored update_golden`";
+
+#[test]
+fn golden_jobs() {
+    for (svg, got) in jobs_now() {
         let want = svg.with_extension("job.json");
-        if update {
-            std::fs::write(&want, serde_json::to_string_pretty(&got).unwrap() + "\n").unwrap();
-            continue;
-        }
-        let want_text = std::fs::read_to_string(&want).unwrap_or_else(|_| panic!("{} is missing: run with UPDATE_GOLDEN=1", want.display()));
+        let want_text = std::fs::read_to_string(&want).unwrap_or_else(|_| panic!("{} is missing: run {UPDATE}", want.display()));
         let want: Value = serde_json::from_str(&want_text).unwrap();
-        assert_eq!(got, want, "{}: the job changed (UPDATE_GOLDEN=1 accepts it)", svg.display());
+        assert_eq!(got, want, "{}: the job changed ({UPDATE} accepts it)", svg.display());
+    }
+}
+
+/// Writes the jobs the SVGs make now over the kept ones.
+#[test]
+#[ignore = "rewrites the golden jobs: run it by name to accept a change, then review the diff"]
+fn update_golden() {
+    for (svg, got) in jobs_now() {
+        let want = svg.with_extension("job.json");
+        std::fs::write(&want, serde_json::to_string_pretty(&got).unwrap() + "\n").unwrap();
+        println!("wrote {}", want.display());
     }
 }

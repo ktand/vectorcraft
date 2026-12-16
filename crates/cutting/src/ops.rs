@@ -92,8 +92,8 @@ pub fn resolve(d: &Document, id: NodeId, default: Op) -> Option<Resolved> {
 mod tests {
     use std::sync::Arc;
 
+    use craft_geom::{Rect, shapes};
     use vectorcraft_doc::Appearance;
-    use vectorcraft_geom::{Rect, shapes};
 
     use super::*;
 

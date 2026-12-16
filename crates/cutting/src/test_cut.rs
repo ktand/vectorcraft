@@ -139,9 +139,9 @@ fn segment_meets(a: [f64; 2], b: [f64; 2], r: RectMm) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Rect, shapes};
     use vectorcraft_cutjob::{CuttingSettings, GroupSetup, Grouping, builtin_materials};
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_geom::{Rect, shapes};
 
     use super::*;
     use crate::set_settings;

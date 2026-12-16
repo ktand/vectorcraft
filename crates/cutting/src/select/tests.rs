@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
+use craft_geom::{Point, shapes};
 use vectorcraft_doc::{Appearance, LayerColor};
-use vectorcraft_geom::{Point, shapes};
 
 use super::*;
 use crate::ops::{resolve, set_own_op};
@@ -171,7 +171,7 @@ fn ruler_guides_are_left_out() {
     let s = add(&mut d, layer, s);
     // A ruler guide has no bounds, so it isn't left out as off the artboard: it must be skipped
     // as a guide, or the job lists it as an object to cut.
-    let guide = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 50.0, artboard: None });
+    let guide = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 50.0, angle: 0.0, artboard: None });
     d.insert(Some(layer), 0, guide).unwrap();
     assert_eq!(ids(&cut(&d)), [s]);
 }

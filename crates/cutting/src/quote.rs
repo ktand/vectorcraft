@@ -73,8 +73,8 @@ pub fn quote(s: &CuttingSettings, job: &CutJob, price_of: &dyn Fn(&str) -> Optio
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Rect, shapes};
     use vectorcraft_doc::{Appearance, Document, Node};
-    use vectorcraft_geom::{Rect, shapes};
 
     use super::*;
 

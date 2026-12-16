@@ -1,10 +1,10 @@
 //! Fork: tiling (C14.7): a design larger than the mat cut in tiles, each an artboard of its own
 //! (`vectorcraft_cutting::tile`), the cutting settings set to the first. One undo step.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_cutting::tile::{DEFAULT_OVERLAP_MM, add_tiles};
 use vectorcraft_doc::{Document, NodeId};
-use vectorcraft_geom::Rect;
 
 use super::{CommandSpec, Result, Session, bad, check_numbers, cmd, has_doc};
 

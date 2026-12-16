@@ -475,7 +475,7 @@ pub fn nest_within(pieces: &[Vec<Shape>], fixed: &[Shape], area: RectMm, opt: Op
 /// ones left where they were because they didn't fit.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DocNested {
-    pub moves: Vec<(vectorcraft_doc::NodeId, vectorcraft_geom::Affine)>,
+    pub moves: Vec<(vectorcraft_doc::NodeId, craft_geom::Affine)>,
     pub unplaced: Vec<vectorcraft_doc::NodeId>,
     pub used_length_mm: f64,
     pub out_of_work: bool,
@@ -506,7 +506,7 @@ pub fn nest_document(d: &vectorcraft_doc::Document, ids: &[vectorcraft_doc::Node
 
 /// [`nest_document`] onto artboard `artboard` laid on the mat (the settings' own for the rest).
 pub fn nest_on(d: &vectorcraft_doc::Document, ids: &[vectorcraft_doc::NodeId], opt: Options, artboard: u32) -> Result<DocNested, String> {
-    use vectorcraft_geom::{Affine, PathEl, Point};
+    use craft_geom::{Affine, PathEl, Point};
     let s = vectorcraft_cutjob::CuttingSettings { artboard, ..crate::settings(d) };
     let placement = crate::placement::place(&s, d).ok_or("the cutting settings' artboard isn't in the document")?;
     // The artboard is the sheet: a job cuts only what lies on it, so nothing goes past it.
@@ -542,7 +542,7 @@ pub fn nest_on(d: &vectorcraft_doc::Document, ids: &[vectorcraft_doc::NodeId], o
     for o in &outlines {
         let on_mat = placement.doc_to_mat * o.path.clone();
         let mut points: Vec<[f64; 2]> = vec![];
-        vectorcraft_geom::flatten(on_mat.elements().iter().copied(), tolerance, |el| {
+        craft_geom::flatten(on_mat.elements().iter().copied(), tolerance, |el| {
             if let PathEl::MoveTo(p) | PathEl::LineTo(p) = el {
                 points.push([p.x, p.y]);
             }
@@ -639,7 +639,7 @@ pub fn nest_sheets(d: &mut vectorcraft_doc::Document, ids: &[vectorcraft_doc::No
         }
         let right = d.artboards.iter().map(|a| a.rect.x1).fold(f64::NEG_INFINITY, f64::max);
         let x0 = right + SHEET_SPACING_PT;
-        let rect = vectorcraft_geom::Rect::new(x0, first.rect.y0, x0 + first.rect.width(), first.rect.y1);
+        let rect = craft_geom::Rect::new(x0, first.rect.y0, x0 + first.rect.width(), first.rect.y1);
         let id = d.next_artboard_id();
         d.artboards.push(vectorcraft_doc::Artboard { id, name: format!("Sheet {}", created + 2), rect, locked: false, ..first.clone() });
         created += 1;
@@ -717,6 +717,7 @@ mod tests {
     fn rectangles_pack_from_the_top_left_the_gap_apart() {
         let pieces: Vec<Vec<Shape>> = (0..6).map(|i| vec![rect(500.0 + 70.0 * i as f64, 500.0, 60.0, 40.0)]).collect();
         let n = nest(&pieces, &[], AREA, Options { gap_mm: 2.0, rotate: false, fine: false });
+        assert_eq!(n.placed.len(), pieces.len());
         assert!(n.placed.iter().all(Option::is_some) && !n.out_of_work);
         let rects: Vec<RectMm> = pieces.iter().zip(&n.placed).map(|(p, at)| rect_of(&moved(&p[0], at.as_ref().unwrap()))).collect();
         check_apart(&rects, 2.0);
@@ -822,7 +823,7 @@ mod scale {
     use super::*;
 
     /// Eighty round pieces of mixed sizes on a 12 × 12 in cut area: all placed, well inside the
-    /// work cap, in reasonable time even in a test build.
+    /// work cap (which is what keeps the time reasonable, even in a test build).
     #[test]
     fn eighty_pieces_nest_quickly() {
         let circle = |r: f64| Shape {
@@ -837,33 +838,34 @@ mod scale {
         let pieces: Vec<Vec<Shape>> = (0..80).map(|i| vec![circle(5.0 + (i % 7) as f64 * 3.0)]).collect();
         let area = RectMm { x0: 0.0, y0: 0.0, x1: 300.0, y1: 300.0 };
         let started = std::time::Instant::now();
-        let n = nest(&pieces, &[], area, Options::default());
+        // A tenth of the work a nesting may take: the measure of how long it takes that doesn't
+        // depend on the machine or the build.
+        let n = nest_within(&pieces, &[], area, Options::default(), MAX_WORK / 10);
         let took = started.elapsed();
         let placed = n.placed.iter().filter(|p| p.is_some()).count();
         eprintln!("80 circles: {placed} placed, {:.0} mm used, {took:?}", n.used_length_mm);
         assert_eq!(placed, 80);
-        assert!(!n.out_of_work);
-        assert!(took.as_secs_f64() < 20.0, "{took:?}");
+        assert!(!n.out_of_work, "more than a tenth of the work cap");
     }
 }
 
 #[cfg(test)]
 mod document {
+    use craft_geom::{Rect, shapes};
     use vectorcraft_doc::{Appearance, Document, Node};
-    use vectorcraft_geom::{Rect, shapes};
 
     use super::*;
 
     /// A five-pointed star `r` across from its centre (`cx`, `cy`), points.
     fn star(d: &mut Document, cx: f64, cy: f64, r: f64) -> Node {
-        let pts: Vec<vectorcraft_geom::Point> = (0..10)
+        let pts: Vec<craft_geom::Point> = (0..10)
             .map(|k| {
                 let a = std::f64::consts::PI * f64::from(k) / 5.0 - std::f64::consts::FRAC_PI_2;
                 let rr = if k % 2 == 0 { r } else { r * 0.45 };
-                vectorcraft_geom::Point::new(cx + rr * a.cos(), cy + rr * a.sin())
+                craft_geom::Point::new(cx + rr * a.cos(), cy + rr * a.sin())
             })
             .collect();
-        let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&pts, true));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&pts, true));
         Node::path(d.alloc_id(), path, Appearance::default())
     }
 

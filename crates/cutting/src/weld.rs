@@ -4,9 +4,9 @@
 //! even-odd, so its holes stay holes; shapes that don't touch stay separate pieces. Open paths
 //! have no inside to unite and are cut as they are, with a warning.
 
+use craft_geom::{BezPath, FillRule, PathData, Rect, Shape};
+use craft_pathops::try_unite_all;
 use vectorcraft_cutjob::{JobWarning, OpKind, SourceRef};
-use vectorcraft_geom::{BezPath, FillRule, PathData, Rect, Shape};
-use vectorcraft_pathops::try_unite_all;
 
 use crate::geometry::{Outline, subpaths};
 
@@ -38,7 +38,7 @@ pub fn weld(outlines: Vec<Outline>) -> (Vec<Outline>, Vec<JobWarning>) {
             continue;
         }
         match objects.iter_mut().find(|(n, _)| *n == o.source.node) {
-            Some((_, p)) => p.extend(o.path.elements().iter().copied().chain([vectorcraft_geom::PathEl::ClosePath])),
+            Some((_, p)) => p.extend(o.path.elements().iter().copied().chain([craft_geom::PathEl::ClosePath])),
             None => {
                 let mut p = o.path.clone();
                 p.close_path();

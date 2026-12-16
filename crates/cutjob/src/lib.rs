@@ -12,6 +12,7 @@
 //! Lengths are millimetres throughout. The crate depends on no other workspace crate, so the
 //! cutting core and the device drivers share it without depending on each other.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 mod job;
 pub mod marks;

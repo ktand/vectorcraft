@@ -1,6 +1,6 @@
+use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::Color;
 use vectorcraft_doc::{Appearance, Node};
-use vectorcraft_geom::{Point, Rect, shapes};
 
 use super::*;
 

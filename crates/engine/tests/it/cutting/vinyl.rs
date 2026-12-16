@@ -44,6 +44,7 @@ fn a_face_becomes_a_layer_for_each_colour() {
     // The job: the base one closed outline (no holes), the skin with holes for the eye and mouth.
     let job = s.execute("cutting.job", &json!({})).unwrap();
     let groups: Vec<Value> = job["job"]["paths"].as_array().unwrap().clone();
+    assert!(groups.len() >= 3, "a cut for each colour at least: {}", groups.len());
     assert!(groups.iter().all(|p| p["closed"].as_bool() == Some(true)), "every cut closed");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(layer_names(&s), before, "one undo step");
@@ -57,7 +58,9 @@ fn the_base_and_overlap_are_checked() {
     let e = s.execute("cutting.vinylLayers", &json!({"base": "gold"})).unwrap_err().to_string();
     assert!(e.contains("no colour gold"), "{e}");
     let r = s.execute("cutting.vinylLayers", &json!({"base": "none", "overlapMm": 0.5})).unwrap();
-    assert!(r["layers"].as_array().unwrap().iter().all(|l| l["base"] == json!(false)), "{r}");
+    let layers = r["layers"].as_array().unwrap();
+    assert!(!layers.is_empty(), "{r}");
+    assert!(layers.iter().all(|l| l["base"] == json!(false)), "{r}");
     s.execute("select.none", &json!({})).ok();
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("select.none", &json!({})).unwrap();

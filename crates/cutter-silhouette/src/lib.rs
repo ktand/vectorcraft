@@ -11,6 +11,7 @@
 //! a machine are marked "to confirm" in the protocol notes.
 
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 // Fork (C4.11): every job checked before it is sent.
 pub mod check;

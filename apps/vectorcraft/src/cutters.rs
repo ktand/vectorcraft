@@ -261,10 +261,16 @@ mod windows_usb {
             assert_eq!(ids("no ids"), None);
         }
 
-        /// Listing finds nothing or something, never fails (no cutter is attached here).
+        /// Listing finds nothing or something, never fails (no cutter is attached here); what it
+        /// finds is named by its own path's ids, each path once.
         #[test]
         fn listing_doesnt_fail() {
-            let _ = UsbPrint.devices();
+            let devices = UsbPrint.devices();
+            for d in &devices {
+                assert_eq!(ids(&d.id), Some((d.vendor_id, d.product_id)), "{}", d.id);
+            }
+            let paths: std::collections::BTreeSet<&str> = devices.iter().map(|d| d.id.as_str()).collect();
+            assert_eq!(paths.len(), devices.len(), "each device once");
         }
     }
 }

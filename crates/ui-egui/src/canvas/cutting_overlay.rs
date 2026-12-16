@@ -16,41 +16,101 @@
 use vectorcraft_cutjob::RectMm;
 use vectorcraft_cutting::placement::{self, MM_PER_PT, Placement};
 
-use super::{Color32, Point, Pos2, Shape, Stroke, Tokens, VectorcraftApp, Xf, pos2, vec2};
+use craft::behavior::CanvasView;
+use craft::behavior::overlay::{Align, Side};
+use craft::ui::bars::{Bar, BarKind};
+use craft::ui::canvas::CanvasSpace;
+use craft::ui::contract::overlay::{Anchor, Dismiss, Outside, Overlay, Place};
+use craft::ui::contract::{Bind, ShowContainer as _};
+use craft::ui::popover::Popover;
+use craft::ui::runtime::env::Env;
+use craft::ui::style::{StyleCx, SurfaceKind};
+use craft_geom::Point;
+use egui::{Color32, Pos2, Shape, Stroke, Ui, vec2};
+
+use crate::VectorcraftApp;
+
+/// The theme's colours the overlay draws in.
+#[derive(Clone, Copy)]
+struct Colors {
+    /// The cut area and the origin.
+    accent: Color32,
+    /// What is wrong: the cut border, an artboard off the mat.
+    warn: Color32,
+    /// The blade's travel and the hatching.
+    dim: Color32,
+    /// A cut's toolpath.
+    cut: Color32,
+    /// A score's toolpath (dashed too).
+    score: Color32,
+    /// What the playback has cut, and the blade.
+    done: Color32,
+}
+
+impl Colors {
+    fn of(ui: &Ui) -> Self {
+        let env = Env::of(ui);
+        let cx = StyleCx::of_env(ui.ctx(), &env);
+        let c = &env.tokens.color;
+        Colors {
+            accent: cx.color(c.overlay.line).egui(),
+            warn: cx.color(c.status.bad.solid).egui(),
+            dim: cx.color(c.text.muted).egui(),
+            cut: cx.color(c.overlay.line).egui(),
+            score: cx.color(c.overlay.guide).egui(),
+            done: cx.color(c.overlay.guide_selected).egui(),
+        }
+    }
+}
+
+/// Runs `draw` under the art: in the canvas's picture, where there is one.
+fn under_art(ui: &mut Ui, space: &CanvasSpace, draw: impl FnOnce(&mut Ui)) {
+    match space.picture_slot() {
+        Some(slot) => super::paint_into(ui, slot, draw),
+        None => draw(ui),
+    }
+}
 
 /// What Cutting View draws under the art (the canvas's hook): the mat.
-pub(super) fn under(app: &VectorcraftApp, painter: &egui::Painter, xf: &Xf) {
+pub(super) fn under(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
     if app.ui.view.cutting {
-        mat_plate(app, painter, xf);
+        under_art(ui, space, |ui| mat_plate(app, ui.painter(), &space.view));
     }
 }
 
 /// What Cutting View draws on the paper, under the art (the canvas's hook after the paper): the
 /// areas Print & Cut keeps clear, hatched, and the cut border (C14.1: under the art, as the
 /// maker's software draws them, so the marks and any art there show whole).
-pub(super) fn on_paper(app: &VectorcraftApp, painter: &egui::Painter, xf: &Xf) {
+pub(super) fn on_paper(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
     if !app.ui.view.cutting {
         return;
     }
     let Some(pl) = placed(app) else { return };
+    let t = Colors::of(ui);
+    let xf = &space.view;
+    under_art(ui, space, |ui| paper_marks(app, ui.painter(), xf, &pl, &t));
+}
+
+/// [`on_paper`]'s drawing.
+fn paper_marks(app: &VectorcraftApp, painter: &egui::Painter, xf: &CanvasView, pl: &Placement, t: &Colors) {
     let to_doc = pl.mat_to_doc();
     let screen = |x: f64, y: f64| xf.to_screen(to_doc * Point::new(x, y));
     let ring = |r: RectMm| {
         let q = [screen(r.x0, r.y0), screen(r.x1, r.y0), screen(r.x1, r.y1), screen(r.x0, r.y1)];
         q.iter().chain(q.first()).copied().collect::<Vec<Pos2>>()
     };
-    let t = Tokens::get(painter.ctx());
-    no_go(app, painter, &pl, &screen, &t);
+    no_go(app, painter, pl, &screen, t);
     // Under the art too, so the marks drawn along it show over it.
-    cut_border(app, painter, &pl, &ring, &t);
+    cut_border(app, painter, pl, &ring, t);
 }
 
 /// What Cutting View draws over the art (the canvas's hook): the job's overlay and the
 /// playback bar.
-pub(super) fn over(app: &VectorcraftApp, painter: &egui::Painter, xf: &Xf, ctx: &egui::Context) {
+pub(super) fn over(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
     if app.ui.view.cutting {
-        cutting_overlay(app, painter, xf);
-        playback_bar(app, ctx, xf);
+        let t = Colors::of(ui);
+        cutting_overlay(app, ui.painter(), &space.view, &t);
+        playback_bar(app, ui, space);
     }
 }
 
@@ -90,14 +150,14 @@ fn placed(app: &VectorcraftApp) -> Option<Placement> {
 /// laid on the mat with, so its lines lie on the art rather than flipped across the artboard; a job
 /// moved `moved_mm` into a corner of the mat (C18.32) is moved back first (C18.33). The Send
 /// window's preview shows both as the material lies.
-pub(crate) fn toolpaths_to_doc(app: &VectorcraftApp, pl: &Placement, moved_mm: [f64; 2]) -> vectorcraft_geom::Affine {
+pub(crate) fn toolpaths_to_doc(app: &VectorcraftApp, pl: &Placement, moved_mm: [f64; 2]) -> craft_geom::Affine {
     let mirrored = app.session.active().is_some_and(|st| {
         let s = vectorcraft_cutting::settings(&st.doc);
         s.mirror && !s.print_and_cut
     });
     let to_doc = if mirrored { pl.mirrored().mat_to_doc() } else { pl.mat_to_doc() };
     let [dx, dy] = moved_mm;
-    if dx.is_finite() && dy.is_finite() { to_doc * vectorcraft_geom::Affine::translate((-dx, -dy)) } else { to_doc }
+    if dx.is_finite() && dy.is_finite() { to_doc * craft_geom::Affine::translate((-dx, -dy)) } else { to_doc }
 }
 
 /// The canvas's note of the corner a job is moved into; none where the artboard decides.
@@ -119,7 +179,7 @@ fn printed(n: f64, inch: bool) -> String {
 }
 
 /// The mat as the physical object, behind the art (C2.7).
-pub(super) fn mat_plate(app: &VectorcraftApp, p: &egui::Painter, xf: &Xf) {
+fn mat_plate(app: &VectorcraftApp, p: &egui::Painter, xf: &CanvasView) {
     let Some(pl) = placed(app) else { return };
     let to_doc = pl.mat_to_doc();
     let screen = |x: f64, y: f64| xf.to_screen(to_doc * Point::new(x, y));
@@ -207,7 +267,7 @@ pub(super) fn mat_plate(app: &VectorcraftApp, p: &egui::Painter, xf: &Xf) {
 }
 
 /// What the art mustn't hide: drawn over it.
-pub(super) fn cutting_overlay(app: &VectorcraftApp, p: &egui::Painter, xf: &Xf) {
+fn cutting_overlay(app: &VectorcraftApp, p: &egui::Painter, xf: &CanvasView, t: &Colors) {
     let Some(pl) = placed(app) else { return };
     let to_doc = pl.mat_to_doc();
     let screen = |x: f64, y: f64| xf.to_screen(to_doc * Point::new(x, y));
@@ -215,7 +275,6 @@ pub(super) fn cutting_overlay(app: &VectorcraftApp, p: &egui::Painter, xf: &Xf) 
         let q = [screen(r.x0, r.y0), screen(r.x1, r.y0), screen(r.x1, r.y1), screen(r.x0, r.y1)];
         q.iter().chain(q.first()).copied().collect::<Vec<Pos2>>()
     };
-    let t = Tokens::get(p.ctx());
     let [w, h] = pl.mat.size_mm;
     let px_per_mm = xf.zoom / MM_PER_PT;
     let cut = pl.mat.cut_area_mm;
@@ -232,9 +291,9 @@ pub(super) fn cutting_overlay(app: &VectorcraftApp, p: &egui::Painter, xf: &Xf) 
         // window's preview shows them as the material lies.
         let art_to_doc = toolpaths_to_doc(app, &pl, made.moved_mm);
         let on_art = |x: f64, y: f64| xf.to_screen(art_to_doc * Point::new(x, y));
-        toolpaths(p, &made.job, &on_art, &t);
+        toolpaths(p, &made.job, &on_art, t);
         if let Some(mm) = crate::cutting::tick(p.ctx(), &made.sim).mm {
-            playback(p, &made.sim, mm, &on_art, &t);
+            playback(p, &made.sim, mm, &on_art, t);
         }
     }
     // The origin: a corner mark, and the unit the mat is numbered in off the corner's diagonal.
@@ -257,9 +316,9 @@ pub(super) fn cutting_overlay(app: &VectorcraftApp, p: &egui::Painter, xf: &Xf) 
     }
     if !pl.fits() {
         let a = ring(pl.artboard_mm);
-        p.add(Shape::line(a.clone(), Stroke::new(2.0, t.bleed)));
+        p.add(Shape::line(a.clone(), Stroke::new(2.0, t.warn)));
         if let Some(top) = a.first() {
-            p.text(*top + vec2(4.0, 4.0), egui::Align2::LEFT_TOP, crate::i18n::t("Off the mat"), font, t.bleed);
+            p.text(*top + vec2(4.0, 4.0), egui::Align2::LEFT_TOP, crate::i18n::t("Off the mat"), font, t.warn);
         }
     }
 }
@@ -279,32 +338,35 @@ pub(crate) fn preview_size(app: &VectorcraftApp, width: f32, max_height: f32) ->
 /// The playback bar (C7.3): in Cutting View with the toolpaths shown, the blade's run played,
 /// stepped and scrubbed from a bar at the foot of the canvas, so the cutting order can be checked
 /// while editing. It moves the same playback as the Send window's.
-pub(super) fn playback_bar(app: &VectorcraftApp, ctx: &egui::Context, xf: &Xf) {
-    if !crate::cutting::shows_toolpaths(ctx) {
+fn playback_bar(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
+    let ctx = ui.ctx().clone();
+    if !crate::cutting::shows_toolpaths(&ctx) {
         return;
     }
-    let Some(job) = crate::cutting::job(app, ctx) else { return };
+    let Some(job) = crate::cutting::job(app, &ctx) else { return };
     let Ok(made) = &*job else { return };
     if made.job.paths.is_empty() {
         return;
     }
-    let t = Tokens::get(ctx);
-    let id = egui::Id::unique("cutting-playback-bar");
-    // Centred at the foot of the canvas, by its size last frame (a guess before the first).
-    let size = ctx.memory(|m| m.area_rect(id)).map_or(vec2(560.0, 40.0), |r| r.size());
-    let pos = pos2(xf.rect.center().x - size.x / 2.0, xf.rect.bottom() - size.y - BAR_MARGIN);
-    egui::Area::new(id).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
-        egui::Frame::NONE
-            .fill(t.panel)
-            .stroke(Stroke::new(1.0, t.tool_active))
-            .corner_radius(egui::CornerRadius::same(5))
-            .inner_margin(egui::Margin::symmetric(8, 6))
-            .show(ui, |ui| crate::cutting::playback_controls(ui, &made.sim, true));
-    });
+    let area = super::bar_area(app, ui, space.view.rect);
+    // A canvas this small has no room for the bar.
+    if !area.is_positive() {
+        return;
+    }
+    // Hung above a point in the middle of the canvas's foot, the theme's gap off it.
+    let gap = Env::of(ui).tokens.space.gap.section;
+    let foot = egui::Rect::from_min_size(egui::pos2(area.center().x, area.bottom() - gap), egui::Vec2::ZERO);
+    let _ = Popover::new(tl!("Cut Playback"), Bind::given(true))
+        .content_surface()
+        .overlay(|_| Overlay::floating().modeless().bounds(area).place(Place::anchored(Anchor::Rect(foot), Side::Above, Align::Center)))
+        .dismiss(Dismiss::new().outside(Outside::Keep))
+        .escape(false)
+        .show(ui, |ui, _| {
+            let _ = Bar::new(tl!("Cut Playback"), BarKind::Tool)
+                .surface(SurfaceKind::Floating)
+                .show(ui, |ui, _| crate::cutting::playback_controls(ui, &made.sim, true));
+        });
 }
-
-/// How far above the canvas's foot the playback bar sits, px.
-const BAR_MARGIN: f32 = 12.0;
 
 /// C18.28: how the Send window's preview is zoomed: by how much over the whole mat (1, or less:
 /// the whole mat), round which point of the document (none: the mat's middle).
@@ -318,7 +380,7 @@ pub(crate) struct PreviewView {
 pub(crate) const PREVIEW_MAX_ZOOM: f64 = 40.0;
 
 /// How the preview in `rect` maps the document to the screen with `view`; none without a mat.
-pub(crate) fn preview_xf(app: &VectorcraftApp, rect: egui::Rect, view: &PreviewView) -> Option<Xf> {
+pub(crate) fn preview_xf(app: &VectorcraftApp, rect: egui::Rect, view: &PreviewView) -> Option<CanvasView> {
     let pl = placed(app)?;
     let to_doc = pl.mat_to_doc();
     let [w, h] = pl.mat.size_mm;
@@ -331,13 +393,9 @@ pub(crate) fn preview_xf(app: &VectorcraftApp, rect: egui::Rect, view: &PreviewV
     let zoom = if view.zoom.is_finite() { view.zoom.clamp(1.0, PREVIEW_MAX_ZOOM) } else { 1.0 };
     let [a, b, ..] = to_doc.as_coeffs();
     let middle = to_doc * Point::new((w + mr - ml) / 2.0, (h + mb - mt) / 2.0);
-    let xf = Xf {
-        rect,
-        zoom: px_per_mm * MM_PER_PT * zoom,
-        center: view.center.filter(|c| zoom > 1.0 && c.x.is_finite() && c.y.is_finite()).unwrap_or(middle),
-        // The mat's x axis back along the screen's.
-        rot: -b.atan2(a),
-    };
+    let center = view.center.filter(|c| zoom > 1.0 && c.x.is_finite() && c.y.is_finite()).unwrap_or(middle);
+    // Turned so the mat's x axis lies back along the screen's.
+    let xf = CanvasView::new(rect, center, px_per_mm * MM_PER_PT * zoom).rotation((-b.atan2(a)).to_degrees());
     (xf.zoom.is_finite() && xf.zoom > 0.0).then_some(xf)
 }
 
@@ -388,15 +446,15 @@ pub(crate) fn blade_at(app: &VectorcraftApp, ctx: &egui::Context) -> Option<Poin
 /// `view` (C18.28): the plate, the cut area and origin, and the job's toolpaths with their
 /// playback, whatever Show Toolpaths and the view say. The mat is drawn upright, its feed edge at
 /// the top, however the artboard lies on it.
-pub(crate) fn preview_zoomed(app: &VectorcraftApp, p: &egui::Painter, rect: egui::Rect, view: &PreviewView) {
+pub(crate) fn preview_zoomed(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect, view: &PreviewView) {
     let Some(pl) = placed(app) else { return };
     let to_doc = pl.mat_to_doc();
     let [w, h] = pl.mat.size_mm;
     let Some(xf) = preview_xf(app, rect, view) else { return };
-    let p = p.with_clip_rect(rect);
+    let p = ui.painter().with_clip_rect(rect);
     mat_plate(app, &p, &xf);
     let screen = |x: f64, y: f64| xf.to_screen(to_doc * Point::new(x, y));
-    let t = Tokens::get(p.ctx());
+    let t = Colors::of(ui);
     let cut = pl.mat.cut_area_mm;
     if cut != (RectMm { x0: 0.0, y0: 0.0, x1: w, y1: h }) {
         let q = [screen(cut.x0, cut.y0), screen(cut.x1, cut.y0), screen(cut.x1, cut.y1), screen(cut.x0, cut.y1)];
@@ -427,11 +485,11 @@ pub(crate) fn preview_zoomed(app: &VectorcraftApp, p: &egui::Painter, rect: egui
 /// the three registration marks where they are printed (the square at the top left, the L corners
 /// at the top right and bottom left, their arms pointing in), and, dashed, the area between them,
 /// the only part that may be cut. Drawn only: nothing of it is sent.
-fn print_and_cut_sheet(p: &egui::Painter, paper: RectMm, r: &vectorcraft_cutjob::JobRegistration, screen: &dyn Fn(f64, f64) -> Pos2, t: &Tokens) {
+fn print_and_cut_sheet(p: &egui::Painter, paper: RectMm, r: &vectorcraft_cutjob::JobRegistration, screen: &dyn Fn(f64, f64) -> Pos2, t: &Colors) {
     let quad = |x0: f64, y0: f64, x1: f64, y1: f64| vec![screen(x0, y0), screen(x1, y0), screen(x1, y1), screen(x0, y1)];
     let sheet = quad(paper.x0, paper.y0, paper.x1, paper.y1);
     // As printed: black marks on white paper, whatever the theme.
-    p.add(Shape::convex_polygon(sheet, Color32::from_rgba_unmultiplied(255, 255, 255, 210), Stroke::new(1.0, t.text_dim)));
+    p.add(Shape::convex_polygon(sheet, Color32::from_rgba_unmultiplied(255, 255, 255, 210), Stroke::new(1.0, t.dim)));
     let ink = Color32::BLACK;
     let fill = |pts: Vec<Pos2>| p.add(Shape::convex_polygon(pts, ink, Stroke::NONE));
     let [x, y] = r.origin_mm;
@@ -462,7 +520,7 @@ const NUMBER_GAP_PX: f32 = 14.0;
 /// it is cut, and its number in the order.
 /// View › Show Cut Border (C14.1): what can be cut, as a thin red line: between the registration
 /// marks for Print & Cut, else the mat's cut area.
-fn cut_border(app: &VectorcraftApp, p: &egui::Painter, pl: &Placement, ring: &dyn Fn(RectMm) -> Vec<Pos2>, t: &Tokens) {
+fn cut_border(app: &VectorcraftApp, p: &egui::Painter, pl: &Placement, ring: &dyn Fn(RectMm) -> Vec<Pos2>, t: &Colors) {
     if !crate::cutting::shows_cut_border(p.ctx()) {
         return;
     }
@@ -476,12 +534,12 @@ fn cut_border(app: &VectorcraftApp, p: &egui::Painter, pl: &Placement, ring: &dy
             r = RectMm { x0: at.x0 + a.x0, y0: at.y0 + a.y0, x1: at.x0 + a.x1, y1: at.y0 + a.y1 };
         }
     }
-    p.add(Shape::line(ring(r), Stroke::new(1.0, t.bleed)));
+    p.add(Shape::line(ring(r), Stroke::new(1.0, t.warn)));
 }
 
 /// Print & Cut (C12.1): the areas round the registration marks where nothing may be printed or
 /// cut, cross-hatched over the art.
-fn no_go(app: &VectorcraftApp, p: &egui::Painter, pl: &Placement, screen: &dyn Fn(f64, f64) -> Pos2, t: &Tokens) {
+fn no_go(app: &VectorcraftApp, p: &egui::Painter, pl: &Placement, screen: &dyn Fn(f64, f64) -> Pos2, t: &Colors) {
     let Some(st) = app.session.active() else { return };
     let s = vectorcraft_cutting::settings(&st.doc);
     if !s.print_and_cut {
@@ -489,7 +547,7 @@ fn no_go(app: &VectorcraftApp, p: &egui::Painter, pl: &Placement, screen: &dyn F
     }
     let Some(m) = vectorcraft_cutting::marks::layout(&s, &st.doc) else { return };
     let at = pl.artboard_mm;
-    let stroke = Stroke::new(1.0, t.text_dim.gamma_multiply(0.6));
+    let stroke = Stroke::new(1.0, t.dim.gamma_multiply(0.6));
     for z in m.no_go() {
         let r = RectMm { x0: at.x0 + z.x0, y0: at.y0 + z.y0, x1: at.x0 + z.x1, y1: at.y0 + z.y1 };
         for [a, b] in hatch(r, HATCH_MM) {
@@ -532,9 +590,9 @@ fn hatch(r: RectMm, step: f64) -> Vec<[[f64; 2]; 2]> {
     out
 }
 
-fn toolpaths(p: &egui::Painter, job: &vectorcraft_cutjob::CutJob, screen: &dyn Fn(f64, f64) -> Pos2, t: &Tokens) {
+fn toolpaths(p: &egui::Painter, job: &vectorcraft_cutjob::CutJob, screen: &dyn Fn(f64, f64) -> Pos2, t: &Colors) {
     use vectorcraft_cutjob::OpKind;
-    let travel = Stroke::new(0.75, t.text_dim.gamma_multiply(0.6));
+    let travel = Stroke::new(0.75, t.dim.gamma_multiply(0.6));
     let font = egui::FontId::proportional(9.0);
     let area = job.mat.cut_area_mm;
     let mut at = screen(area.x0, area.y0);
@@ -550,7 +608,7 @@ fn toolpaths(p: &egui::Painter, job: &vectorcraft_cutjob::CutJob, screen: &dyn F
         drawn += pts.len();
         p.extend(Shape::dashed_line(&[at, start], travel, 3.0, 3.0));
         let score = job.operations.get(path.op).is_some_and(|o| o.kind == OpKind::Score);
-        let color = if score { t.smart_guide } else { t.selection };
+        let color = if score { t.score } else { t.cut };
         let mut line = pts.clone();
         if path.closed {
             line.push(start);
@@ -577,8 +635,8 @@ fn toolpaths(p: &egui::Painter, job: &vectorcraft_cutjob::CutJob, screen: &dyn F
 
 /// The run played back to `mm` (C3.7): what the blade has cut so far drawn strong over the
 /// toolpaths, and the blade where it is, filled while down.
-fn playback(p: &egui::Painter, sim: &vectorcraft_cutjob::Simulation, mm: f64, screen: &dyn Fn(f64, f64) -> Pos2, t: &Tokens) {
-    let done = Stroke::new(3.0, t.accent_strong);
+fn playback(p: &egui::Painter, sim: &vectorcraft_cutjob::Simulation, mm: f64, screen: &dyn Fn(f64, f64) -> Pos2, t: &Colors) {
+    let done = Stroke::new(3.0, t.done);
     let mut left = mm;
     for m in &sim.moves {
         if left <= 0.0 {
@@ -594,16 +652,16 @@ fn playback(p: &egui::Painter, sim: &vectorcraft_cutjob::Simulation, mm: f64, sc
     let blade = sim.at_mm(mm);
     let at = screen(blade.position[0], blade.position[1]);
     if blade.down {
-        p.circle_filled(at, 5.0, t.accent_strong);
+        p.circle_filled(at, 5.0, t.done);
     } else {
-        p.circle_stroke(at, 5.0, Stroke::new(2.0, t.accent_strong));
+        p.circle_stroke(at, 5.0, Stroke::new(2.0, t.done));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{RectMm, hatch, ticks};
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
 
     /// C18.28: the preview zoomed: twice the scale at 2, round the point asked for; at 1 or less
     /// (or not finite) the whole mat round its middle, whatever centre is given.

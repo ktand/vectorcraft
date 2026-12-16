@@ -1,5 +1,5 @@
+use craft_geom::Rect;
 use vectorcraft_cutjob::{MatGeometry, OpKind, SourceRef};
-use vectorcraft_geom::Rect;
 
 use super::*;
 

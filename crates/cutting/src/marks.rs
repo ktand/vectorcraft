@@ -4,10 +4,10 @@
 //! ARCHITECTURE.md › 4.2) whatever it is renamed to. The marks themselves are generated in code
 //! from [`vectorcraft_cutjob::marks`].
 
+use craft_geom::{PathData, Point, SubPath};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_cutjob::{CuttingSettings, JobRegistration, JobWarning, Mark, MarkLayout, Op, RectMm};
 use vectorcraft_doc::{Appearance, Document, ForeignAttribute, LayerColor, Node, NodeId};
-use vectorcraft_geom::{PathData, Point, SubPath};
 
 use crate::ops::{NS, PREFIX, set_own_op};
 use crate::placement::{MM_PER_PT, Placement};
@@ -156,7 +156,7 @@ fn printed_near(d: &Document, s: &CuttingSettings, no_go: &[RectMm]) -> Vec<u64>
     let layers: Vec<NodeId> = d.layers.iter().filter(|l| Some(l.id) != marks).map(|l| l.id).collect();
     let items = crate::select::art_under(d, &layers);
     let (outlines, _) = crate::geometry::outlines(d, &items);
-    let mm = |p: vectorcraft_geom::Point| [(p.x - a.x0) * MM_PER_PT, (p.y - a.y0) * MM_PER_PT];
+    let mm = |p: craft_geom::Point| [(p.x - a.x0) * MM_PER_PT, (p.y - a.y0) * MM_PER_PT];
     let mut found = vec![];
     let mut budget = MAX_PRINTED_POINTS;
     for o in &outlines {
@@ -166,8 +166,8 @@ fn printed_near(d: &Document, s: &CuttingSettings, no_go: &[RectMm]) -> Vec<u64>
         let reach = d.node(vectorcraft_doc::NodeId(o.source.node)).map_or(0.0, |n| n.appearance.outset() * MM_PER_PT);
         let zones: Vec<RectMm> = no_go.iter().map(|c| RectMm { x0: c.x0 - reach, y0: c.y0 - reach, x1: c.x1 + reach, y1: c.y1 + reach }).collect();
         let mut pts = vec![];
-        vectorcraft_geom::flatten(o.path.elements().iter().copied(), 0.25, |el| match el {
-            vectorcraft_geom::PathEl::MoveTo(p) | vectorcraft_geom::PathEl::LineTo(p) => pts.push(mm(p)),
+        craft_geom::flatten(o.path.elements().iter().copied(), 0.25, |el| match el {
+            craft_geom::PathEl::MoveTo(p) | craft_geom::PathEl::LineTo(p) => pts.push(mm(p)),
             _ => {}
         });
         if o.closed
@@ -236,8 +236,8 @@ fn winds(pts: &[[f64; 2]], q: [f64; 2]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Rect, shapes};
     use vectorcraft_cutjob::{JobError, Orientation};
-    use vectorcraft_geom::{Rect, shapes};
 
     use super::*;
     use crate::{BuildError, build_job, set_settings, settings};
