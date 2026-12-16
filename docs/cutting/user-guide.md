@@ -448,6 +448,9 @@ For stickers and shapes printed and cut out. Select the art, then open **Contour
 - **Background Tolerance:** how far from the background's colour a pixel may be and still count as background
   (default 10 %). Raise it when bits of background are left round the picture (a JPEG's noise, a soft shadow);
   lower it when the cut eats into light parts of the picture.
+- **Set Background Color:** the background is the colour you type in **Background** (as `#rrggbb`), not the one
+  most of the image's edge has. For a picture that covers most of its edge, where the guess goes wrong. The field
+  starts at the colour the last contour read from an image, white before any.
 - **Add Contour:** adds the line.
 
 Pieces closer together than twice the offset share one line. The line goes on a **Cut Contour** layer (thin
@@ -455,9 +458,7 @@ magenta, set to Cut), and the art itself is set to No Cut, so only the line roun
 contour away and puts the art's operation back.
 
 An image with no plain background (a photo to its edges) is cut round its frame, and the panel says so under
-the button. Specks of picture under a millimetre get no line of their own. When the background isn't the
-colour most of the edge has, `cutting.contour` takes it as `background: "#rrggbb"`; the panel has no field for
-it yet.
+the button. Specks of picture under a millimetre get no line of their own.
 
 ### Stencils: bridges
 
