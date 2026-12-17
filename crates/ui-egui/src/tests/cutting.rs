@@ -71,6 +71,67 @@ fn the_cutting_view_draws_the_mat_as_printed() {
     assert!(!frame_texts(&mut app, &ctx).iter().any(|t| t == "200 × 300 mm"));
 }
 
+/// Is `p` inside the polygon `points`?
+fn inside(points: &[Pos2], p: Pos2) -> bool {
+    let mut hit = false;
+    for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) {
+            hit = !hit;
+        }
+    }
+    hit
+}
+
+/// Does `shape` fill `p` with an opaque colour? The canvas's fills are rectangles, closed paths and
+/// untextured meshes.
+fn covers(shape: &egui::Shape, p: Pos2) -> bool {
+    match shape {
+        egui::Shape::Rect(r) => r.fill.a() == 255 && r.rect.contains(p),
+        egui::Shape::Path(path) => path.closed && path.fill.a() == 255 && inside(&path.points, p),
+        egui::Shape::Mesh(mesh) if mesh.texture_id == egui::TextureId::default() => mesh.indices.as_chunks::<3>().0.iter().any(|t| {
+            let v = t.map(|i| mesh.vertices[i as usize]);
+            v.iter().all(|v| v.color.a() == 255) && inside(&v.map(|v| v.pos), p)
+        }),
+        _ => false,
+    }
+}
+
+/// C18.35: the mat shows beside the artboard. The canvas fills the area round the artboards after
+/// the fork's first hook ran, and covered a mat drawn there: nothing opaque may be painted over
+/// the mat's plate beside the artboard, and the artboard's paper still lies over it.
+#[test]
+fn the_mat_shows_round_the_artboard() {
+    let mut app = app();
+    let ctx = crate::testing::ui_context();
+    app.run("view.cutting", json!({})).unwrap();
+    app.run("view.setZoom", json!({"zoom": 50})).unwrap();
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+    let mut out = ctx.run_ui(raw, |ui| crate::canvas::show(&mut app, ui));
+    out.textures_delta.clear();
+    let shapes = flat(&out.shapes);
+    let grey = egui::Color32::from_gray(158);
+    let (at, plate) = shapes
+        .iter()
+        .enumerate()
+        .find_map(|(i, s)| match s {
+            egui::Shape::Path(p) if p.closed && p.fill == grey => Some((i, p)),
+            _ => None,
+        })
+        .expect("the mat's plate");
+    let later = &shapes[at + 1..];
+    // The artboard's paper, drawn again over the plate: one point on it, one on the mat to its right.
+    let paper = later
+        .iter()
+        .find_map(|s| match s {
+            egui::Shape::Path(p) if p.closed && p.fill == egui::Color32::WHITE => Some(egui::Rect::from_points(&p.points)),
+            _ => None,
+        })
+        .expect("the artboard's paper over the mat");
+    let (beside, on) = (paper.right_center() + vec2(20.0, 0.0), paper.center());
+    assert!(inside(&plate.points, beside) && inside(&plate.points, on), "both on the mat: {paper:?}");
+    assert!(!later.iter().any(|s| covers(s, beside)), "the mat is covered beside the artboard");
+}
+
 /// Zoomed out, numbers thin out to stay readable rather than overlap.
 #[test]
 fn labels_thin_out_when_zoomed_out() {
