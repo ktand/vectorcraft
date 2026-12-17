@@ -495,14 +495,12 @@ fn show_body(
     let live = kind == BodyKind::Live;
     let presenting = app.ui.screen_mode == 3;
     let background = space.background();
-    // Fork: the cutting mat, behind the artboards and the art.
-    cutting_overlay::under(app, ui, space);
     let mut out = Body {
         context_at: artboards::show(app, ui, space, win, kind).map(|p| space.view.to_screen(p)),
         context_key: background.context.is_none() && background.context_key,
         ..Body::default()
     };
-    // Fork: on the paper, under the art (Print & Cut's areas kept clear).
+    // Fork: the cutting mat behind the artboards, and on the paper, under the art, Print & Cut's areas kept clear.
     cutting_overlay::on_paper(app, ui, space);
     grids(app, ui, space, win);
     if live {

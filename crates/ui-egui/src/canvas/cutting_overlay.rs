@@ -71,16 +71,14 @@ fn under_art(ui: &mut Ui, space: &CanvasSpace, draw: impl FnOnce(&mut Ui)) {
     }
 }
 
-/// What Cutting View draws under the art (the canvas's hook): the mat.
-pub(super) fn under(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
-    if app.ui.view.cutting {
-        under_art(ui, space, |ui| mat_plate(app, ui.painter(), &space.view));
-    }
-}
-
-/// What Cutting View draws on the paper, under the art (the canvas's hook after the paper): the
-/// areas Print & Cut keeps clear, hatched, and the cut border (C14.1: under the art, as the
-/// maker's software draws them, so the marks and any art there show whole).
+/// What Cutting View draws under the art (the canvas's hook after the artboards): the mat, the
+/// artboards' paper over it, and on the paper the areas Print & Cut keeps clear, hatched, and the
+/// cut border (C14.1: under the art, as the maker's software draws them, so the marks and any art
+/// there show whole).
+///
+/// C18.35: the mat is drawn after the artboards, not before. The canvas's pasteboard fills the
+/// area round the artboards into the same picture slot, and a mat drawn before it was covered. The
+/// paper is drawn again over the mat so the mat stays behind the artboards.
 pub(super) fn on_paper(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
     if !app.ui.view.cutting {
         return;
@@ -88,7 +86,26 @@ pub(super) fn on_paper(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
     let Some(pl) = placed(app) else { return };
     let t = Colors::of(ui);
     let xf = &space.view;
-    under_art(ui, space, |ui| paper_marks(app, ui.painter(), xf, &pl, &t));
+    under_art(ui, space, |ui| {
+        mat_plate(app, ui.painter(), xf);
+        papers(app, ui.painter(), xf);
+        paper_marks(app, ui.painter(), xf, &pl, &t);
+    });
+}
+
+/// The paper of each artboard, over the mat. Not with the transparency grid on the artboards: the
+/// mat shows through them there.
+fn papers(app: &VectorcraftApp, painter: &egui::Painter, xf: &CanvasView) {
+    let Some(st) = app.session.active() else { return };
+    if !super::artboards::shows_artboards(app) || super::artboards::shows_transparency_grid(st) {
+        return;
+    }
+    let paper = super::artboards::paper_color(&st.doc.setup);
+    for ab in &st.doc.artboards {
+        let r = ab.rect;
+        let quad = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|(x, y)| xf.to_screen(Point::new(x, y)));
+        painter.add(Shape::convex_polygon(quad.to_vec(), super::artboards::artboard_paper(ab, paper), Stroke::NONE));
+    }
 }
 
 /// [`on_paper`]'s drawing.
