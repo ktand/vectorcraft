@@ -4,10 +4,10 @@
 //! made into layered vinyl (C18.30). The designs made from the art (sketch
 //! fill, rhinestones, puzzles) are in [`super::patterns`].
 
-use craft::theme::Rgba;
-use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft::color_ui::ui::{ColorPopover, PickedColor};
+use craft::theme::{Rgba, Srgba};
+use craft::ui::contract::{Bind, ShowContainer as _};
 use craft::ui::form::Field;
-use craft::ui::text::TextField;
 use egui::Ui;
 use serde_json::{Value, json};
 
@@ -101,7 +101,7 @@ struct ContourChoice {
     tolerance: f64,
     /// C11.8: the background's colour is the one given, not the one read from the image's edge.
     own_background: bool,
-    /// The background's colour (RGB): the one typed or, until one is, the one the last contour
+    /// The background's colour (RGB): the one picked or, until one is, the one the last contour
     /// read from an image.
     background: [u8; 3],
     note: Option<(bool, String)>,
@@ -167,12 +167,14 @@ fn contour_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         if c.own_background {
             let [r, g, b] = c.background;
-            let mut color = Rgba::rgb(r, g, b);
+            let shown = PickedColor::rgb(Srgba::rgb(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0));
+            let mut picked = None;
             Field::new(tl!("Background").to_string()).show(ui, |ui, _| {
-                TextField::hex(tl!("Background"), Bind::bound(&mut color)).id_salt("cutting-contour-background").show(ui);
+                picked = ColorPopover::new(tl!("Background"), Bind::given(shown)).show(ui).events.value().map(|p| p.color);
             });
-            let [r, g, b, _] = color.0;
-            c.background = [r, g, b];
+            if let Some(p) = picked {
+                c.background = p.to_rgb_array().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
         }
     }
     let images = if c.pictures { "picture" } else { "frame" };
