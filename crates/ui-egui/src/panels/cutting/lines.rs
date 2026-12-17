@@ -4,8 +4,10 @@
 //! made into layered vinyl (C18.30). The designs made from the art (sketch
 //! fill, rhinestones, puzzles) are in [`super::patterns`].
 
-use craft::ui::contract::ShowContainer as _;
+use craft::theme::Rgba;
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::form::Field;
+use craft::ui::text::TextField;
 use egui::Ui;
 use serde_json::{Value, json};
 
@@ -97,6 +99,11 @@ struct ContourChoice {
     pictures: bool,
     /// How far from an image's background colour a pixel may be and still be background, percent.
     tolerance: f64,
+    /// C11.8: the background's colour is the one given, not the one read from the image's edge.
+    own_background: bool,
+    /// The background's colour (RGB): the one typed or, until one is, the one the last contour
+    /// read from an image.
+    background: [u8; 3],
     note: Option<(bool, String)>,
 }
 
@@ -107,6 +114,8 @@ impl Default for ContourChoice {
             holes: false,
             pictures: true,
             tolerance: vectorcraft_cutting::contour::picture::DEFAULT_TOLERANCE,
+            own_background: false,
+            background: [u8::MAX; 3],
             note: None,
         }
     }
@@ -120,6 +129,13 @@ fn said(r: &Value, done: String) -> (bool, String) {
         Some(why) => (true, format!("{done}. {} {} {why}", framed.len(), tl!("images cut round their frame:"))),
         None => (false, done),
     }
+}
+
+/// The background colour a contour step read from the first image it took one away from.
+fn read_background(r: &Value) -> Option<[u8; 3]> {
+    let hex = r["images"].as_array()?.iter().find_map(|i| i["background"].as_str())?;
+    let [r, g, b, _] = Rgba::from_hex(hex)?.0;
+    Some([r, g, b])
 }
 
 /// A cut line round the selected art (C11.1): how far out, whether holes are kept, and Add
@@ -144,12 +160,35 @@ fn contour_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
             c.tolerance = v.clamp(0.0, most);
         }
     }
+    if c.pictures {
+        let hint = "Take away this colour, not the one most of the image's edge has: for a picture that covers most of its edge.";
+        if super::check_hint(ui, "Set Background Color", c.own_background, hint) {
+            c.own_background = !c.own_background;
+        }
+        if c.own_background {
+            let [r, g, b] = c.background;
+            let mut color = Rgba::rgb(r, g, b);
+            Field::new(tl!("Background").to_string()).show(ui, |ui, _| {
+                TextField::hex(tl!("Background"), Bind::bound(&mut color)).id_salt("cutting-contour-background").show(ui);
+            });
+            let [r, g, b, _] = color.0;
+            c.background = [r, g, b];
+        }
+    }
     let images = if c.pictures { "picture" } else { "frame" };
+    let [r, g, b] = c.background;
+    let background = c.own_background.then(|| Rgba::rgb(r, g, b).to_hex());
     let selected = app.session.active().is_some_and(|st| !st.selection.is_empty());
     if super::button(ui, tl!("Add Contour"), selected, Some(tl!("A cut line round the selected art; the art itself is set to No Cut."))) {
-        let asked = json!({ "offsetMm": c.offset_mm, "holes": c.holes, "images": images, "tolerance": c.tolerance });
+        let asked = json!({ "offsetMm": c.offset_mm, "holes": c.holes, "images": images, "tolerance": c.tolerance, "background": background });
         c.note = Some(match app.run("cutting.contour", asked) {
-            Ok(r) => said(&r, format!("{} {}", r["pieces"], tl!("contour lines on the Cut Contour layer"))),
+            Ok(r) => {
+                // The colour read from an image is where a colour of one's own starts.
+                if let Some(read) = read_background(&r).filter(|_| !c.own_background) {
+                    c.background = read;
+                }
+                said(&r, format!("{} {}", r["pieces"], tl!("contour lines on the Cut Contour layer")))
+            }
             Err(e) => (true, e),
         });
     }
@@ -167,7 +206,8 @@ fn contour_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
             "Print & Cut on, a kiss cut round each selected design at the Offset, a print bleed, and a stronger cut round the whole sheet, cut last."
         );
         if super::button(ui, tl!("Make Sticker Sheet"), selected, Some(hint)) {
-            let asked = json!({ "offsetMm": c.offset_mm.min(20.0), "sheetCut": true, "images": images, "tolerance": c.tolerance });
+            let asked =
+                json!({ "offsetMm": c.offset_mm.min(20.0), "sheetCut": true, "images": images, "tolerance": c.tolerance, "background": background });
             c.note = Some(match app.run("cutting.stickers", asked) {
                 Ok(r) => said(&r, format!("{} {}", r["pieces"], tl!("stickers, and a cut round the sheet"))),
                 Err(e) => (true, e),
@@ -406,6 +446,36 @@ mod tests {
         run(&mut p, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50}));
         run(&mut p, "cutting.contour", json!({"offsetMm": 2}));
         assert!(p.app().session.active().unwrap().doc.layers.iter().any(|l| l.name.as_deref() == Some("Cut Contour")));
+    }
+
+    /// C11.8: a background colour of one's own is the one taken away. The image is ink but for a
+    /// white strip down its left: with white set (the field's first colour), the contour goes
+    /// round the ink; read from the image's edge, the ink is the background, and it goes round
+    /// the strip.
+    #[test]
+    fn a_set_background_colour_is_the_one_taken_away() {
+        let which = Rc::new(Cell::new(show as Show));
+        let mut p = panel(app(Some((600, 600))), &which);
+        let strip = image::RgbaImage::from_fn(100, 100, |x, _| image::Rgba(if x < 20 { [255, 255, 255, 255] } else { [20, 40, 160, 255] }));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(strip).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let data = vectorcraft_format::base64_encode(&png);
+        run(&mut p, "file.place", json!({"name": "strip.png", "dataBase64": data, "at": [300, 300], "link": false}));
+        let widths = |p: &Panel| -> Vec<f64> {
+            let app = p.app();
+            let doc = &app.session.active().unwrap().doc;
+            let layer = doc.layers.iter().find(|l| l.name.as_deref() == Some("Cut Contour")).unwrap();
+            layer.children().unwrap().iter().map(|n| n.geometric_bounds().unwrap().width()).collect()
+        };
+        assert!(!has(&p, "Background"), "no colour field until one is asked for: {:?}", p.texts());
+        p.click("Set Background Color");
+        assert!(has(&p, "Background"), "{:?}", p.texts());
+        p.click("Add Contour");
+        p.click("Set Background Color");
+        p.click("Add Contour");
+        let w = widths(&p);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0] > 2.0 * w[1], "round the ink, wider than round the strip: {w:?}");
     }
 
     /// C11.5: the Stencil section; Add Bridges works on the selection.
